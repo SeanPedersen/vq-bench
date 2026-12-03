@@ -65,7 +65,8 @@ pub struct MethodResult {
     pub code_bits_per_dim: f64,
     /// Wall-clock time to fit the model on the `n_fit` sample (seconds).
     pub fit_s: f64,
-    /// Peak additional heap during fit (bytes above the pre-fit baseline).
+    /// Peak additional heap during fit (bytes above the pre-fit baseline). For the PQ family it
+    /// grows with the thread count, since segments and split branches are fitted concurrently.
     pub fit_peak_bytes: u64,
     pub encode_s: f64,
     /// Peak additional heap during encoding (bytes above the pre-encode baseline).

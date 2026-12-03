@@ -84,7 +84,8 @@ Three things the **harness** owns, deliberately kept out of quantizers:
 - **Size accounting.** `byte_split` measures the model and codes the quantizer actually
   produced, so a quantizer cannot misreport its own footprint.
 - **Memory and parallelism policy.** Read-block and chunk size, the thread pool, and
-  suppressing nested faer parallelism are the driver's business.
+  suppressing nested faer parallelism are the driver's business. A primitive's `fit` may
+  fan out over independent parts (segments, split branches) on that same pool.
 - **Cost measurement.** A counting global allocator (`mem.rs`) captures peak heap across
   fit and across a single encode; per-query latencies become avg/p50/p90/p99.
 

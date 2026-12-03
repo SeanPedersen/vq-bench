@@ -13,6 +13,7 @@
 //! the parametric rotation (`pca_rotate` -> `balance_parts`).
 
 use ndarray::{s, Array2, ArrayView2, Axis};
+use rayon::prelude::*;
 
 use super::rotation_model;
 use crate::{coding, math, Primitive, SegmentSplit};
@@ -49,21 +50,27 @@ impl Primitive for OptimizePq {
         for _ in 0..self.iters {
             let rotated = math::matmul(vectors, rotation.view());
             // PQ reconstruction of the rotated data, segment by segment.
+            // Segments are independent and seeded per segment, so they are fit in parallel.
+            let segment_recons: Vec<Array2<f32>> = segments
+                .par_iter()
+                .enumerate()
+                .map(|(seg, &(start, end))| {
+                    let segment = rotated.slice(s![.., start..end]);
+                    // Refit cold rather than from the previous step's centroids.
+                    let centroids = math::lloyd_kmeans(
+                        segment,
+                        self.centroids,
+                        KMEANS_ITERS,
+                        self.seed.wrapping_add(seg as u64),
+                    );
+                    let assign = math::nearest_centroid(segment, centroids.view());
+                    let idx: Vec<usize> = assign.iter().map(|&a| a as usize).collect();
+                    centroids.select(Axis(0), &idx)
+                })
+                .collect();
             let mut recon = Array2::<f32>::zeros(rotated.raw_dim());
-            for (seg, &(start, end)) in segments.iter().enumerate() {
-                let segment = rotated.slice(s![.., start..end]);
-                // Refit cold rather than from the previous step's centroids.
-                let centroids = math::lloyd_kmeans(
-                    segment,
-                    self.centroids,
-                    KMEANS_ITERS,
-                    self.seed.wrapping_add(seg as u64),
-                );
-                let assign = math::nearest_centroid(segment, centroids.view());
-                let idx: Vec<usize> = assign.iter().map(|&a| a as usize).collect();
-                recon
-                    .slice_mut(s![.., start..end])
-                    .assign(&centroids.select(Axis(0), &idx));
+            for (&(start, end), seg_recon) in segments.iter().zip(&segment_recons) {
+                recon.slice_mut(s![.., start..end]).assign(seg_recon);
             }
             // Procrustes: R = argmax_orthogonal tr(R^T * X^T Xhat) minimizes ||X R - Xhat||.
             let cross = math::matmul(vectors.t(), recon.view());

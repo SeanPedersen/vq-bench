@@ -52,7 +52,7 @@ A run configuration is a single JSON file describing the datasets, evaluation pa
 | `seed` | master seed for all sampling and seeded primitives (default `1`) |
 | `n_reconstruct`, `n_eval` | the number of reconstructions and evaluation queries to measure; reconstructions are taken from rows outside the fit set when `n_fit` holds some out |
 | `n_base`, `n_fit`, `n_calib` | optionally subsample the base vectors, fit vectors, or calibration queries |
-| `threads` | number of threads used in encoding (default: all logical cores; overridden by the environment variable `RAYON_NUM_THREADS`) |
+| `threads` | number of threads used in fit and encoding (default: all logical cores; overridden by the environment variable `RAYON_NUM_THREADS`) |
 
 Run `vqb show quantizers` and `vqb show metrics` to see the names of the quantizers and metrics supported in VQ-bench. The following is an example of a run configuration which evaluates two quantizers on the `arxiv` dataset using three quality metrics.
 

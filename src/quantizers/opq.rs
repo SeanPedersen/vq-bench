@@ -255,4 +255,17 @@ mod tests {
         let recon = codec.reconstruct(&model, &r);
         assert_close(&codec.score(&model, q.view(), &r), &q.dot(&recon.t()), 1e-3);
     }
+
+    /// `OptimizePq` and `Split` fit their segments in parallel; the model must not depend
+    /// on how many threads the pool has.
+    #[test]
+    fn model_is_independent_of_thread_count() {
+        let v = correlated(300, 32, 3);
+        let codec = opq_with("identity", 3, 4, 1, 32);
+        let fit_in = |n: usize| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+            pool.install(|| codec.fit(v.view(), None))
+        };
+        assert_eq!(fit_in(1), fit_in(4));
+    }
 }

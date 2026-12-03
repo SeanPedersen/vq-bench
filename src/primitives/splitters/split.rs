@@ -4,6 +4,7 @@
 use std::sync::OnceLock;
 
 use ndarray::{Array2, ArrayView2};
+use rayon::prelude::*;
 
 use crate::coding::{put_len, take, take_len};
 use crate::{Pipeline, Primitive, Splitter};
@@ -148,9 +149,11 @@ impl<S: Splitter> Primitive for Split<S> {
         let sub_vectors = self.splitter.apply(&splitter_model, vectors, &splitter_refs);
         let sub_queries = queries.map(|q| self.splitter.apply_queries(&splitter_model, q));
         let dims = self.branch_dims(&splitter_model, dim);
+        // Branches are independent and seeded per branch, so fitting them in parallel gives
+        // the same models as fitting them in order.
         let child_models = self
             .children(&dims)
-            .iter()
+            .par_iter()
             .enumerate()
             .map(|(b, child)| {
                 child.fit(
