@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use crate::results::Timing;
 
 const MAGIC: &[u8; 4] = b"VQBR";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 pub struct RawData {
     pub meta: RawMeta,
@@ -22,6 +22,8 @@ pub struct RawMeta {
     pub ks: Vec<usize>,
     pub temperatures: Vec<f64>,
     pub n_reconstruct: usize,
+    /// Base rows `fit` saw (0: unset, or a v4 capture, which predates recording it).
+    pub n_fit: usize,
     pub timestamp: u64,
     /// Worker threads used for encoding.
     pub threads: usize,
@@ -141,6 +143,7 @@ fn write_header(w: &mut Writer, m: &RawMeta, n_datasets: u32) {
     w.u64_vec(&m.ks.iter().map(|&k| k as u64).collect::<Vec<_>>());
     w.f64_vec(&m.temperatures);
     w.u64(m.n_reconstruct as u64);
+    w.u64(m.n_fit as u64);
     w.u64(m.timestamp);
     w.u64(m.threads as u64);
     w.u64(m.cores as u64);
@@ -304,7 +307,8 @@ pub fn from_bytes(bytes: &[u8]) -> Result<RawData> {
         bail!("not a vqb raw capture (bad magic)");
     }
     let version = r.u32()?;
-    if version != VERSION {
+    // v4 differs only in lacking `n_fit`, so its captures still replay.
+    if !(4..=VERSION).contains(&version) {
         bail!("unsupported raw version {version}");
     }
     let meta = RawMeta {
@@ -316,6 +320,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<RawData> {
             (0..n).map(|_| r.f64()).collect::<Result<_>>()?
         },
         n_reconstruct: r.u64()? as usize,
+        n_fit: if version >= 5 { r.u64()? as usize } else { 0 },
         timestamp: r.u64()?,
         threads: r.u64()? as usize,
         cores: r.u64()? as usize,
@@ -399,6 +404,7 @@ mod tests {
                 ks: vec![1, 10],
                 temperatures: vec![0.5, 1.0],
                 n_reconstruct: 2,
+                n_fit: 3,
                 timestamp: 123,
                 threads: 4,
                 cores: 8,
@@ -451,6 +457,7 @@ mod tests {
         let back = from_bytes(&buf).unwrap();
         assert_eq!(back.meta.name, "exp");
         assert_eq!(back.meta.ks, vec![1, 10]);
+        assert_eq!(back.meta.n_fit, 3);
         assert_eq!(back.meta.threads, 4);
         assert_eq!(back.meta.cores, 8);
         assert_eq!(back.meta.arch, "x86_64");
@@ -467,5 +474,13 @@ mod tests {
         assert_eq!(m.recon_us, Some(0.7));
         assert_eq!(m.approx_scores[1], vec![0.1, 0.8]);
         assert_eq!(m.recons.as_ref().unwrap()[0], vec![0.9, 0.1, 0.0]);
+
+        // A v4 capture is the same bytes without `n_fit`, which follows `n_reconstruct`.
+        let at = 8 + (4 + 3) + 8 + (4 + 2 * 8) * 2 + 8;
+        let mut v4 = buf.clone();
+        v4[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(v4.drain(at..at + 8).collect::<Vec<_>>(), 3u64.to_le_bytes());
+        let old = from_bytes(&v4).unwrap();
+        assert_eq!((old.meta.n_fit, old.meta.timestamp), (0, 123));
     }
 }

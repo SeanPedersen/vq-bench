@@ -35,7 +35,8 @@ reporting lives in `src/bin/vqb/`. Adding a primitive or quantizer does not touc
    validates dataset names, metric names, and param names, which is all `--dry-run` does.
 2. **Per dataset** (`run.rs::run_dataset`) loads the HDF5 (`dataset.rs`), then takes
    *seeded* subsamples: the searched DB (`n_base`), the rows used only for `fit`
-   (`n_fit`), and the calibration queries (`n_calib`). Each derives from the master seed,
+   (`n_fit`), and the calibration queries (`n_calib`). The reconstruction sample is the
+   rows that follow the fit rows in the same shuffle, so it is held out from `fit`. Each derives from the master seed,
    so `run` and `encode` see identical rows. Ground truth is the exact dot of each eval
    query against its candidate pool; if the DB was subsampled, the pool is recomputed by
    brute force, since the dataset's shipped neighbors index the full base.
@@ -44,7 +45,7 @@ reporting lives in `src/bin/vqb/`. Adding a primitive or quantizer does not touc
    across the rayon pool: chunks are independent because encoding is neighbor-blind, and
    the indexed collect keeps row order, so output is byte-identical for any thread count.
    `score` runs each query against its own candidates; `reconstruct` runs on a sample of
-   `n_reconstruct` rows.
+   `n_reconstruct` rows, taken from outside the fit set when `n_fit` holds some out.
 4. **Capture and reduce.** Raw scores and reconstructions stream into a `.raw` binary
    capture (`raw.rs`) as each method finishes, so a whole run's outputs never sit in
    memory at once. `aggregate.rs` reduces them to the requested metrics (computed in

@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-/// Meta fields that must agree for two results files to be mergeable.
-const GATE_META: &[&str] = &["seed", "k", "temp", "n_reconstruct"];
+/// Meta fields that must agree for two results files to be mergeable. `n_fit` picks the rows
+/// reconstruction metrics use; files older than it lack it, so they merge only together.
+const GATE_META: &[&str] = &["seed", "k", "temp", "n_reconstruct", "n_fit"];
 /// Per-dataset facts that must agree when merging methods into a shared dataset.
-const GATE_DATASET: &[&str] = &["dim", "n_base", "n_eval", "n_candidates"];
+const GATE_DATASET: &[&str] = &["dim", "n_base", "n_eval", "n_candidates", "n_reconstruct"];
 
 /// Merge `inputs` (≥2) into one results file. Errors unless every file's run
 /// metadata matches; combines datasets, and within a shared dataset merges

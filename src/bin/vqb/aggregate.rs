@@ -98,6 +98,7 @@ pub fn dataset_result(
         n_base: d.n_base,
         n_eval: d.n_eval,
         n_candidates: d.n_candidates,
+        n_reconstruct: d.recon_indices.len(),
         methods: d
             .methods
             .iter()
@@ -117,6 +118,7 @@ pub fn run(data: &RawData, metrics: &[String], ks: &[usize], temps: &[f64]) -> R
             ks: ks.to_vec(),
             temperatures: temps.to_vec(),
             n_reconstruct: m.n_reconstruct,
+            n_fit: m.n_fit,
             timestamp: m.timestamp,
             threads: m.threads,
             cores: m.cores,

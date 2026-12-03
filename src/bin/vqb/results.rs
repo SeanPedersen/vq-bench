@@ -24,6 +24,8 @@ pub struct RunMeta {
     #[serde(rename = "temp")]
     pub temperatures: Vec<f64>,
     pub n_reconstruct: usize,
+    /// Base rows `fit` saw, which reconstruction rows avoid (0: unset, or a pre-v5 capture).
+    pub n_fit: usize,
     pub timestamp: u64,
     /// Worker threads used for encoding.
     pub threads: usize,
@@ -48,6 +50,8 @@ pub struct DatasetResult {
     pub n_base: usize,
     pub n_eval: usize,
     pub n_candidates: usize,
+    /// Rows reconstruction metrics were measured on: `n_reconstruct`, or fewer if short.
+    pub n_reconstruct: usize,
     pub methods: Vec<MethodResult>,
 }
 

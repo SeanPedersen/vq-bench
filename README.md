@@ -50,7 +50,7 @@ A run configuration is a single JSON file describing the datasets, evaluation pa
 | `k` | the `k` values for recall@k / SOS@k (default `[1, 10, 50]`) |
 | `temp` | softmax temperatures for the `kl` / `tv` metrics (default `[0.5, 1.0, 2.0]`) |
 | `seed` | master seed for all sampling and seeded primitives (default `1`) |
-| `n_reconstruct`, `n_eval` | the number of reconstructions and evaluation queries to measure |
+| `n_reconstruct`, `n_eval` | the number of reconstructions and evaluation queries to measure; reconstructions are taken from rows outside the fit set when `n_fit` holds some out |
 | `n_base`, `n_fit`, `n_calib` | optionally subsample the base vectors, fit vectors, or calibration queries |
 | `threads` | number of threads used in encoding (default: all logical cores; overridden by the environment variable `RAYON_NUM_THREADS`) |
 
@@ -115,7 +115,7 @@ vqb encode <config> --stream          # fit + encode a base larger than RAM
 vqb run    <config> --stream          # ... and score it too
 ```
 
-`--stream` requires `n_fit` and `n_reconstruct` in the config, since both otherwise default to every base row.
+`--stream` requires `n_fit` and `n_reconstruct` in the config, since `n_fit` otherwise defaults to every base row and `n_reconstruct` to every row outside the fit set.
 
 ### Viewing the results
 

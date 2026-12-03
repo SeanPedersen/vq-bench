@@ -44,11 +44,42 @@ fn subset_indices(len: usize, n: usize, seed: u64) -> Vec<usize> {
     if n >= len {
         return (0..len).collect();
     }
+    let mut idx = shuffled(len, seed);
+    idx.truncate(n);
+    idx
+}
+
+/// Salt of the fit-row shuffle: `fit_subsample` takes its first `n_fit` rows, and
+/// `recon_indices` the rows after them, so the two must shuffle with the same seed.
+const FIT_SALT: u64 = 0xf17f;
+/// Salt of the reconstruction sample when `fit` sees the whole DB and no row is held out.
+const RECON_SALT: u64 = 0xf17;
+
+fn shuffled(len: usize, seed: u64) -> Vec<usize> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut idx: Vec<usize> = (0..len).collect();
     idx.shuffle(&mut rng);
-    idx.truncate(n);
     idx
+}
+
+/// The DB rows reconstruction metrics are measured on: the `n_reconstruct` rows that follow
+/// the fit rows in the fit shuffle, so MSE is out of sample. When `fit` sees the whole DB,
+/// no row is held out, and they are a seeded subset of it as before.
+fn recon_indices(n_base: usize, cfg: &RunConfig) -> Vec<usize> {
+    let n_rec = cfg.n_reconstruct.unwrap_or(usize::MAX);
+    let n_fit = cfg.n_fit.unwrap_or(usize::MAX);
+    if n_fit >= n_base {
+        return subset_indices(n_base, n_rec, cfg.seed ^ RECON_SALT);
+    }
+    let held_out = &shuffled(n_base, cfg.seed ^ FIT_SALT)[n_fit..];
+    if n_rec != usize::MAX && n_rec > held_out.len() {
+        eprintln!(
+            "  warning: n_reconstruct {n_rec} exceeds the {} rows outside the fit set; \
+             reconstructing those",
+            held_out.len()
+        );
+    }
+    held_out[..n_rec.min(held_out.len())].to_vec()
 }
 
 // Seeded subsamples shared by `run` and `encode` so both see the same DB, calib,
@@ -79,7 +110,7 @@ fn calib_subsample(loaded: &Loaded, cfg: &RunConfig) -> Option<Array2<f32>> {
 
 /// The base rows used only for `fit`, or `None` to fit on the whole DB.
 fn fit_subsample(db: &Base, cfg: &RunConfig) -> Result<Option<Array2<f32>>> {
-    let idx = subset_indices(db.nrows(), cfg.n_fit.unwrap_or(usize::MAX), cfg.seed ^ 0xf17f);
+    let idx = subset_indices(db.nrows(), cfg.n_fit.unwrap_or(usize::MAX), cfg.seed ^ FIT_SALT);
     if idx.len() == db.nrows() {
         return Ok(None);
     }
@@ -650,11 +681,7 @@ fn run_dataset<W: std::io::Write>(
         );
     }
 
-    let recon_idx = subset_indices(
-        n_base,
-        cfg.n_reconstruct.unwrap_or(usize::MAX),
-        cfg.seed ^ 0xF17,
-    );
+    let recon_idx = recon_indices(n_base, cfg);
     let references = rows_to_vec(&db.gather(&recon_idx)?);
 
     let calib = calib_subsample(loaded, cfg);
@@ -781,6 +808,7 @@ fn run_dataset<W: std::io::Write>(
         n_base,
         n_eval: head.n_eval,
         n_candidates,
+        n_reconstruct: recon_idx.len(),
         methods: method_results,
     })
 }
@@ -805,6 +833,7 @@ pub fn run(config_path: &Path, fresh: bool, mode: dataset::Mode, paths: &Paths) 
         ks: cfg.ks.clone(),
         temperatures: cfg.temperatures.clone(),
         n_reconstruct: cfg.n_reconstruct.unwrap_or(0),
+        n_fit: cfg.n_fit.unwrap_or(0),
         timestamp: now_secs(),
         threads,
         cores: logical_cores(),
@@ -853,6 +882,7 @@ pub fn run(config_path: &Path, fresh: bool, mode: dataset::Mode, paths: &Paths) 
             ks: meta.ks,
             temperatures: meta.temperatures,
             n_reconstruct: meta.n_reconstruct,
+            n_fit: meta.n_fit,
             timestamp: meta.timestamp,
             threads: meta.threads,
             cores: meta.cores,
@@ -1226,5 +1256,20 @@ mod tests {
             check_identity(&id, db, fit.as_ref(), calib.as_ref());
             assert_eq!((id.seed, id.dim), (7, 4));
         }
+    }
+
+    #[test]
+    fn reconstruction_rows_are_held_out_from_fit() {
+        let fit_idx =
+            |cfg: &RunConfig| subset_indices(100, cfg.n_fit.unwrap(), cfg.seed ^ FIT_SALT);
+        let mut cfg = cfg_with(None, Some(30), None);
+        cfg.n_reconstruct = Some(20);
+        let rec = recon_indices(100, &cfg);
+        assert_eq!(rec.len(), 20);
+        assert!(rec.iter().all(|i| !fit_idx(&cfg).contains(i)));
+        cfg.n_reconstruct = Some(10);
+        assert_eq!(recon_indices(100, &cfg), rec[..10]);
+        cfg.n_reconstruct = Some(500);
+        assert_eq!(recon_indices(100, &cfg).len(), 70);
     }
 }

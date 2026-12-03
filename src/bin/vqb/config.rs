@@ -29,7 +29,8 @@ pub struct RunConfig {
     /// Master seed for all sampling and seeded primitives.
     #[serde(default = "default_seed")]
     pub seed: u64,
-    /// Database vectors sampled for reconstruction metrics (default: all of `db`).
+    /// Database vectors sampled for reconstruction metrics, outside the fit rows when `n_fit`
+    /// holds some out (default: all such rows).
     #[serde(default)]
     pub n_reconstruct: Option<usize>,
     /// Eval queries sampled for scoring metrics (default: all of `eval`).
