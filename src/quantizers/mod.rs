@@ -33,4 +33,5 @@ quantizers! {
     pq_rr => PqRr,
     opq => Opq,
     opq_p => OpqP,
+    ezpq => Ezpq,
 }

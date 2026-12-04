@@ -98,6 +98,12 @@ pub(crate) trait FromParam: Sized {
     fn from_value(v: &Value) -> Result<Self>;
 }
 
+impl FromParam for bool {
+    fn from_value(v: &Value) -> Result<bool> {
+        v.as_bool().context("must be true or false")
+    }
+}
+
 impl FromParam for u8 {
     fn from_value(v: &Value) -> Result<u8> {
         let n = v.as_u64().context("must be a non-negative integer")?;

@@ -19,8 +19,8 @@ pub trait Splitter: Send + Sync {
     where
         Self: Sized;
 
-    /// Number of branches each vector fans out to.
-    fn n_branches(&self) -> usize;
+    /// Number of branches each vector fans out to under the fitted `model`.
+    fn n_branches(&self, model: &[u8]) -> usize;
 
     /// Fit model on vectors, and optionally queries. Default: no model.
     fn fit(&self, _vectors: ArrayView2<f32>, _queries: Option<ArrayView2<f32>>) -> Vec<u8> {

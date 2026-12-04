@@ -39,7 +39,7 @@ impl<S: Splitter> Split<S> {
 
     /// Per-branch input dim, by branch order.
     fn branch_dims(&self, splitter_model: &[u8], in_dim: usize) -> Vec<usize> {
-        (0..self.splitter.n_branches())
+        (0..self.splitter.n_branches(splitter_model))
             .map(|b| self.splitter.branch_in_dim(splitter_model, in_dim, b))
             .collect()
     }
@@ -106,6 +106,22 @@ impl<S: Splitter> Split<S> {
         }
         (splitter_codes, branch_codes)
     }
+
+    /// Unpack `(dim, splitter_model, child_models)`, one child model per branch the
+    /// splitter model fans out to.
+    fn unpack_model<'m>(&self, model: &'m [u8]) -> (usize, &'m [u8], Vec<&'m [u8]>) {
+        let mut cur = model;
+        let dim = take_len(&mut cur);
+        let sm_len = take_len(&mut cur);
+        let splitter_model = take(&mut cur, sm_len);
+        let child_models = (0..self.splitter.n_branches(splitter_model))
+            .map(|_| {
+                let len = take_len(&mut cur);
+                take(&mut cur, len)
+            })
+            .collect();
+        (dim, splitter_model, child_models)
+    }
 }
 
 /// Pack the input dim, the splitter model, and each child model into one blob.
@@ -119,21 +135,6 @@ fn pack_model(dim: usize, splitter_model: &[u8], child_models: &[Vec<u8>]) -> Ve
         buf.extend_from_slice(m);
     }
     buf
-}
-
-/// Unpack `(dim, splitter_model, child_models)` for `n_children` branches.
-fn unpack_model(model: &[u8], n_children: usize) -> (usize, &[u8], Vec<&[u8]>) {
-    let mut cur = model;
-    let dim = take_len(&mut cur);
-    let sm_len = take_len(&mut cur);
-    let splitter_model = take(&mut cur, sm_len);
-    let child_models = (0..n_children)
-        .map(|_| {
-            let len = take_len(&mut cur);
-            take(&mut cur, len)
-        })
-        .collect();
-    (dim, splitter_model, child_models)
 }
 
 impl<S: Splitter> Primitive for Split<S> {
@@ -166,7 +167,7 @@ impl<S: Splitter> Primitive for Split<S> {
     }
 
     fn encode(&self, model: &[u8], vectors: ArrayView2<f32>) -> Vec<Vec<u8>> {
-        let (dim, splitter_model, child_models) = unpack_model(model, self.splitter.n_branches());
+        let (dim, splitter_model, child_models) = self.unpack_model(model);
         assert_eq!(dim, vectors.ncols(), "Split fitted for another dim");
         let splitter_codes = self.splitter.encode(splitter_model, vectors);
         let splitter_refs: Vec<&[u8]> = splitter_codes.iter().map(Vec::as_slice).collect();
@@ -204,7 +205,7 @@ impl<S: Splitter> Primitive for Split<S> {
         child_recons: Option<ArrayView2<f32>>,
     ) -> Array2<f32> {
         debug_assert!(child_recons.is_none(), "Split is terminal");
-        let (dim, splitter_model, child_models) = unpack_model(model, self.splitter.n_branches());
+        let (dim, splitter_model, child_models) = self.unpack_model(model);
         let (children, lens) = self.children_and_lens(splitter_model, &child_models, dim);
         let (splitter_codes, branch_codes) = Self::split_codes(&lens, codes);
         let recons: Vec<Array2<f32>> = children
@@ -223,7 +224,7 @@ impl<S: Splitter> Primitive for Split<S> {
         child_scores: Option<ArrayView2<f32>>,
     ) -> Array2<f32> {
         debug_assert!(child_scores.is_none(), "Split is terminal");
-        let (dim, splitter_model, child_models) = unpack_model(model, self.splitter.n_branches());
+        let (dim, splitter_model, child_models) = self.unpack_model(model);
         let (children, lens) = self.children_and_lens(splitter_model, &child_models, dim);
         let (splitter_codes, branch_codes) = Self::split_codes(&lens, codes);
         let sub_queries = self.splitter.apply_queries(splitter_model, queries);
@@ -250,7 +251,7 @@ impl<S: Splitter> Primitive for Split<S> {
         if model.is_empty() {
             return None;
         }
-        let (dim, splitter_model, child_models) = unpack_model(model, self.splitter.n_branches());
+        let (dim, splitter_model, child_models) = self.unpack_model(model);
         assert_eq!(dim, in_dim, "Split fitted for another dim");
         self.children_and_lens(splitter_model, &child_models, in_dim).1.into_iter().sum()
     }
@@ -296,7 +297,7 @@ mod tests {
             "split after the highest-variance column (fitted layout)"
         }
 
-        fn n_branches(&self) -> usize {
+        fn n_branches(&self, _model: &[u8]) -> usize {
             2
         }
 

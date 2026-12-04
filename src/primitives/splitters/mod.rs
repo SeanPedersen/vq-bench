@@ -3,6 +3,7 @@
 
 primitives! { Splitter:
     segment => SegmentSplit,
+    ez => EzSplit,
 }
 
 mod split;

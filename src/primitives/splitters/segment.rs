@@ -62,7 +62,7 @@ impl Splitter for SegmentSplit {
         "slice each vector into equal-width segments, one branch per segment"
     }
 
-    fn n_branches(&self) -> usize {
+    fn n_branches(&self, _model: &[u8]) -> usize {
         self.widths.len()
     }
 

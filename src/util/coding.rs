@@ -71,6 +71,13 @@ pub(crate) fn unpack_model<T: ModelField>(model: &[u8]) -> T {
     out
 }
 
+/// Read only a model's leading field(s), leaving the rest unread: for a hot-path reader
+/// that needs a small header without copying the payload behind it.
+pub(crate) fn unpack_model_head<T: ModelField>(model: &[u8]) -> T {
+    let mut cur = model;
+    T::read(&mut cur)
+}
+
 impl ModelField for u32 {
     fn write(&self, buf: &mut Vec<u8>) {
         buf.extend_from_slice(&self.to_le_bytes());
