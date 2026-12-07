@@ -60,6 +60,9 @@ pub struct DatasetResult {
 #[derive(Debug, Serialize)]
 pub struct MethodResult {
     pub label: String,
+    /// What `fit` chose beyond the config, e.g. PQ-RR's rank at a fixed `bits`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fit_note: Option<String>,
     pub bits_per_dim: f64,
     pub model_bits_per_dim: f64,
     pub code_bits_per_dim: f64,

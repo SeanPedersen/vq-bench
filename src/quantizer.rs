@@ -86,6 +86,12 @@ pub trait Quantizer: Send + Sync {
         queries: ArrayView2<f32>,
         candidate_codes: &[&[u8]],
     ) -> Array2<f32>;
+
+    /// What `fit` chose that the config doesn't say (`"rank=128, section_dim=2"`), for the
+    /// results. Default: nothing.
+    fn fit_note(&self, _model: &[u8]) -> Option<String> {
+        None
+    }
 }
 
 /// Implement the four [`Quantizer`] runtime methods by delegating to the [`Pipeline`]

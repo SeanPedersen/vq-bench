@@ -1,6 +1,7 @@
 //! Seeded randomness. ChaCha8 is the one RNG the crate uses.
 
 use ndarray::Array2;
+use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
 use rand_distr::{Distribution, StandardNormal};
 
@@ -29,6 +30,13 @@ pub fn rademacher(rng: &mut Rng, (rows, cols): (usize, usize)) -> Array2<f32> {
     Array2::from_shape_fn((rows, cols), |_| if rng.random_bool(0.5) { 1.0 } else { -1.0 })
 }
 
+/// A uniformly random permutation of `0..n`.
+pub fn permutation(rng: &mut Rng, n: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    order.shuffle(rng);
+    order
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,5 +61,15 @@ mod tests {
             }
         }
         assert_eq!(q, random_orthogonal(&mut seed(7), 5));
+    }
+
+    #[test]
+    fn permutation_is_seeded_and_complete() {
+        let p = permutation(&mut seed(3), 50);
+        let mut sorted = p.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..50).collect::<Vec<_>>());
+        assert_eq!(p, permutation(&mut seed(3), 50));
+        assert_ne!(p, permutation(&mut seed(4), 50));
     }
 }

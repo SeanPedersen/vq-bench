@@ -600,6 +600,7 @@ fn score_and_reconstruct(
         recon_us,
         approx_scores,
         recons: Some(rows_to_vec(&recons)),
+        fit_note: q.fit_note(model),
     }
 }
 
@@ -782,6 +783,9 @@ fn run_dataset<W: std::io::Write>(
                 cfg.seed,
             )
         );
+        if let Some(note) = &rm.fit_note {
+            eprintln!("    ↳ fit chose {note}");
+        }
         // Tell the user this method skipped fit+encode by reusing a code file.
         if let Some(t) = reused_threads {
             eprintln!(
@@ -1051,6 +1055,9 @@ fn encode_dataset(
             store.fit_s(),
             store.encode_s(),
         );
+        if let Some(note) = q.fit_note(store.model()) {
+            eprintln!("    ↳ fit chose {note}");
+        }
     }
     Ok(())
 }

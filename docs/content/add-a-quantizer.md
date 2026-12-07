@@ -40,6 +40,7 @@ Defaulted (override when applicable):
 | `display_name()` | the type's name | the display name used in results (`Pq` overrides it to `"PQ"`) |
 | `params()` | none | the accepted param names |
 | `verify_params(params)` | flags unknown param names | checks that user parameters are valid |
+| `fit_note(model)` | none | what `fit` chose that the config doesn't say, recorded in the results (`PqRr` reports its rank) |
 
 ## Example
 

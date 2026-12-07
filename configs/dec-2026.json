@@ -31,7 +31,7 @@
     { "name": "itq" },
     { "name": "itq_asym" },
     { "name": "pq", "centroids": 256, "section_dim": [8, 4, 3, 2] },
-    { "name": "pq_rr", "centroids": 256, "section_dim": [8, 4, 3, 2] },
+    { "name": "pq_rr", "centroids": 256, "bits": [1, 2, 2.666667, 4] },
     { "name": "opq", "centroids": 256, "section_dim": [8, 4, 3, 2] },
     { "name": "opq_p", "centroids": 256, "section_dim": [8, 4, 3, 2] },
     { "name": "ezpq", "bits": [1, 2, 2.666667, 4] }

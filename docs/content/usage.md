@@ -74,7 +74,7 @@ vqb run configs/minmax-compare.json              # run the config
 ```
 
 Each run measures size (bits per dimension) and the given quality metrics, as well as additional resource metrics (fit and encode time and peak memory, per-query latency, etc.). Results are written to `results/`, including a `.raw` capture of the reconstructions and scoring
-values, and an aggregated `.json`. See [Output locations](#output-locations) to put them elsewhere.
+values, and an aggregated `.json`. A method whose `fit` makes a choice the config leaves open records it in a `fit_note` field (PQ-RR given `bits` notes the rank it picked). See [Output locations](#output-locations) to put them elsewhere.
 
 The remaining commands split `run` into reusable stages: `encode` does the
 expensive fit + encode once, and `eval` recomputes the metrics from an existing `.raw`.

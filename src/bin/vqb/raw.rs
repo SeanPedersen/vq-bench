@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use crate::results::Timing;
 
 const MAGIC: &[u8; 4] = b"VQBR";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 pub struct RawData {
     pub meta: RawMeta,
@@ -63,6 +63,8 @@ pub struct RawMethod {
     pub recon_us: Option<f64>,
     pub approx_scores: Vec<Vec<f32>>,
     pub recons: Option<Vec<Vec<f32>>>,
+    /// What `fit` chose beyond the config (`Quantizer::fit_note`); `None` before v6.
+    pub fit_note: Option<String>,
 }
 
 // --- serialize -------------------------------------------------------------
@@ -187,6 +189,13 @@ fn write_method(w: &mut Writer, m: &RawMethod) {
         }
         None => w.bool(false),
     }
+    match &m.fit_note {
+        Some(note) => {
+            w.bool(true);
+            w.str(note);
+        }
+        None => w.bool(false),
+    }
 }
 
 /// Streams a capture to a sink one record at a time, so the runner never holds
@@ -307,7 +316,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<RawData> {
         bail!("not a vqb raw capture (bad magic)");
     }
     let version = r.u32()?;
-    // v4 differs only in lacking `n_fit`, so its captures still replay.
+    // v4 lacks `n_fit` and v5 the per-method `fit_note`; both still replay.
     if !(4..=VERSION).contains(&version) {
         bail!("unsupported raw version {version}");
     }
@@ -356,6 +365,11 @@ pub fn from_bytes(bytes: &[u8]) -> Result<RawData> {
                 approx_scores: r.f32_jagged()?,
                 recons: if r.bool()? {
                     Some(r.f32_jagged()?)
+                } else {
+                    None
+                },
+                fit_note: if version >= 6 && r.bool()? {
+                    Some(r.str()?)
                 } else {
                     None
                 },
@@ -439,6 +453,7 @@ mod tests {
                     recon_us: Some(0.7),
                     approx_scores: vec![vec![0.9, 0.4], vec![0.1, 0.8]],
                     recons: Some(vec![vec![0.9, 0.1, 0.0], vec![0.0, 0.9, 0.0]]),
+                    fit_note: Some("rank=2".into()),
                 }],
             }],
         };
@@ -474,6 +489,13 @@ mod tests {
         assert_eq!(m.recon_us, Some(0.7));
         assert_eq!(m.approx_scores[1], vec![0.1, 0.8]);
         assert_eq!(m.recons.as_ref().unwrap()[0], vec![0.9, 0.1, 0.0]);
+        assert_eq!(m.fit_note.as_deref(), Some("rank=2"));
+
+        // A v5 capture is the same bytes without the trailing `fit_note`.
+        let mut v5 = buf.clone();
+        v5[4..8].copy_from_slice(&5u32.to_le_bytes());
+        v5.truncate(buf.len() - (1 + 4 + "rank=2".len()));
+        assert_eq!(from_bytes(&v5).unwrap().datasets[0].methods[0].fit_note, None);
 
         // A v4 capture is the same bytes without `n_fit`, which follows `n_reconstruct`.
         let at = 8 + (4 + 3) + 8 + (4 + 2 * 8) * 2 + 8;

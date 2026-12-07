@@ -55,6 +55,7 @@ pub fn method_result(
     let recons = m.recons.as_ref();
     MethodResult {
         label: m.label.clone(),
+        fit_note: m.fit_note.clone(),
         bits_per_dim: sig6(m.bits_per_dim),
         model_bits_per_dim: sig6(m.model_bits_per_dim),
         code_bits_per_dim: sig6(m.code_bits_per_dim),
