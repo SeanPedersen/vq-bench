@@ -118,3 +118,195 @@ mod tests {
         assert_eq!(lloyd_kmeans(x.view(), 16, 10, 5), lloyd_kmeans(x.view(), 16, 10, 5));
     }
 }
+
+/// Scalar Lloyd-Max codebook of `k` sorted levels for `values`, iterated on sorted data
+/// (cells are contiguous runs, so each step is exact) until the levels move less than
+/// `1e-7` of the spread or `iters` steps pass.
+///
+/// Lloyd cannot move levels past each other in 1-d, so the start decides the optimum it
+/// reaches. It starts from the Gaussian optimum at the sample's mean and std (the caller's
+/// input is principal components): the Lloyd-Max table up to 256 levels, and beyond it the
+/// high-rate optimum, whose level density `f^(1/3)` is the density of `N(mu, 3 sigma^2)`.
+/// Equal-mass quantiles, the obvious distribution-free start, leave 256-level codebooks
+/// 3-6x above the optimum: their density `f` starves the tails, which Lloyd refills only
+/// over ~1e5 steps.
+pub fn lloyd_1d(values: &[f32], k: usize, iters: usize) -> Vec<f32> {
+    assert!(k >= 1 && !values.is_empty(), "lloyd_1d needs k >= 1 and data");
+    let mut x: Vec<f64> = values.iter().map(|&v| v as f64).collect();
+    x.sort_by(f64::total_cmp);
+    let n = x.len();
+    let mut prefix = vec![0.0f64; n + 1];
+    for (i, &v) in x.iter().enumerate() {
+        prefix[i + 1] = prefix[i] + v;
+    }
+    let mean = |lo: usize, hi: usize| (prefix[hi] - prefix[lo]) / (hi - lo) as f64;
+    let mu = prefix[n] / n as f64;
+    let sigma = (x.iter().map(|v| (v - mu).powi(2)).sum::<f64>() / n as f64).sqrt();
+    let mut levels: Vec<f64> = if k.is_power_of_two() && k <= 256 {
+        crate::codebooks::lloyd_max_normal(k)
+            .iter()
+            .map(|&l| mu + sigma * l as f64)
+            .collect()
+    } else {
+        let spread = 3f64.sqrt() * sigma;
+        (0..k)
+            .map(|c| mu + spread * normal_quantile((c as f64 + 0.5) / k as f64))
+            .collect()
+    };
+    let mut bounds = vec![0usize; k + 1];
+    bounds[k] = n;
+    let tol = 1e-7 * (x[n - 1] - x[0]).max(f64::MIN_POSITIVE);
+    for _ in 0..iters {
+        for c in 1..k {
+            let cut = 0.5 * (levels[c - 1] + levels[c]);
+            bounds[c] = x.partition_point(|&v| v < cut);
+        }
+        let mut moved = 0.0f64;
+        for c in 0..k {
+            if bounds[c + 1] > bounds[c] {
+                let next = mean(bounds[c], bounds[c + 1]);
+                moved = moved.max((next - levels[c]).abs());
+                levels[c] = next;
+            }
+        }
+        if moved < tol {
+            break;
+        }
+    }
+    levels.iter().map(|&v| v as f32).collect()
+}
+
+/// Inverse standard normal CDF for `p` in (0, 1) (Acklam's rational approximation,
+/// relative error below 1.2e-9).
+#[allow(clippy::excessive_precision)]
+fn normal_quantile(p: f64) -> f64 {
+    const A: [f64; 6] = [
+        -3.969683028665376e1,
+        2.209460984245205e2,
+        -2.759285104469687e2,
+        1.383577518672690e2,
+        -3.066479806614716e1,
+        2.506628277459239,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e1,
+        1.615858368580409e2,
+        -1.556989798598866e2,
+        6.680131188771972e1,
+        -1.328068155288572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-3,
+        -3.223964580411365e-1,
+        -2.400758277161838,
+        -2.549732539343734,
+        4.374664141464968,
+        2.938163982698783,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-3,
+        3.224671290700398e-1,
+        2.445134137142996,
+        3.754408661907416,
+    ];
+    let tail = |q: f64| {
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    };
+    if p < 0.02425 {
+        tail((-2.0 * p.ln()).sqrt())
+    } else if p > 1.0 - 0.02425 {
+        -tail((-2.0 * (1.0 - p).ln()).sqrt())
+    } else {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    }
+}
+
+#[cfg(test)]
+mod lloyd_1d_tests {
+    use super::*;
+
+    /// On a large N(0,1) sample the fitted levels approach the canonical Lloyd-Max table.
+    #[test]
+    fn matches_the_gaussian_lloyd_max_levels() {
+        let g = crate::math::gaussian(&mut crate::math::seed(1), (200_000, 1));
+        let v: Vec<f32> = g.iter().copied().collect();
+        for b in 1..=4 {
+            let got = lloyd_1d(&v, 1 << b, 500);
+            let want = crate::codebooks::lloyd_max_normal(1 << b);
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 0.02, "b={b}: {got:?} vs {want:?}");
+            }
+        }
+    }
+
+    /// Held-out distortion of sorted `levels` on `test`.
+    fn mse(levels: &[f32], test: &[f32]) -> f64 {
+        let q = |z: f32| levels[crate::codebooks::nearest(levels, z)];
+        test.iter()
+            .map(|&z| ((z - q(z)) as f64).powi(2))
+            .sum::<f64>()
+            / test.len() as f64
+    }
+
+    /// At 8 bits the fitted codebook is within a few percent of the Lloyd-Max optimum on
+    /// held-out data, at the iteration budget `CastAlloc` uses. An equal-mass quantile
+    /// start left it 3-6x above.
+    #[test]
+    fn eight_bit_codebook_is_near_lloyd_max() {
+        let normal = |s, n| {
+            crate::math::gaussian(&mut crate::math::seed(s), (n, 1))
+                .into_raw_vec_and_offset()
+                .0
+        };
+        let (train, test): (Vec<f32>, Vec<f32>) = (normal(1, 100_000), normal(2, 500_000));
+        let opt = mse(&crate::codebooks::lloyd_max_normal(256), &test);
+        let r = mse(&lloyd_1d(&train, 256, 200), &test) / opt;
+        assert!(r < 1.05, "256-level codebook at {r:.3}x Lloyd-Max");
+    }
+
+    /// Past the table (here 10 bits), the start is the high-rate optimum; the codebook
+    /// lands near the Panter-Dite distortion `sqrt(3) pi / 2 / k^2`.
+    #[test]
+    fn ten_bit_codebook_is_near_panter_dite() {
+        let normal = |s, n| {
+            crate::math::gaussian(&mut crate::math::seed(s), (n, 1))
+                .into_raw_vec_and_offset()
+                .0
+        };
+        let (train, test): (Vec<f32>, Vec<f32>) = (normal(3, 400_000), normal(4, 500_000));
+        let k = 1024;
+        let l = lloyd_1d(&train, k, 200);
+        assert_eq!(l.len(), k);
+        assert!(l.windows(2).all(|w| w[0] <= w[1]));
+        let pd = 3f64.sqrt() * std::f64::consts::PI / 2.0 / (k * k) as f64;
+        let r = mse(&l, &test) / pd;
+        assert!(r < 1.05, "1024-level codebook at {r:.3}x Panter-Dite");
+    }
+
+    #[test]
+    fn normal_quantile_inverts_known_points() {
+        for (p, z) in [
+            (0.5, 0.0),
+            (0.975, 1.959963984540054),
+            (0.001, -3.090232306167813),
+        ] {
+            assert!(
+                (normal_quantile(p) - z).abs() < 1e-8,
+                "{p}: {}",
+                normal_quantile(p)
+            );
+        }
+    }
+
+    #[test]
+    fn levels_are_sorted_and_count_is_k() {
+        let v = [3.0f32, 1.0, 2.0, 2.0, 9.0, -4.0];
+        let l = lloyd_1d(&v, 4, 100);
+        assert_eq!(l.len(), 4);
+        assert!(l.windows(2).all(|w| w[0] <= w[1]), "{l:?}");
+    }
+}

@@ -18,4 +18,5 @@ primitives! { Primitive:
     cast_sign => CastSign,
     cast_hamming => CastHamming,
     kmeans => Kmeans,
+    cast_alloc => CastAlloc,
 }

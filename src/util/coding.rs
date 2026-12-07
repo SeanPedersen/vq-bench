@@ -11,6 +11,8 @@
 //!    drives encoding (`pack`/`pack_scalars`), the fixed size (`byte_len`, which
 //!    feeds `code_bytes`), and decoding (`unpack::<K>`) -- so the three can never
 //!    disagree, and levels read from the front while scalars read from the tail.
+//!    `MixedLayout` is the same contract for levels of per-position widths, which a
+//!    stage reads off its fitted model.
 //! 3. FRAMING belongs to the pipeline (`put_len`/`take_len`/`take`) -- primitives
 //!    never frame, length-prefix, or pack across vectors.
 //!
@@ -84,6 +86,15 @@ impl ModelField for u32 {
     }
     fn read(cur: &mut &[u8]) -> Self {
         u32::from_le_bytes(take(cur, 4).try_into().unwrap())
+    }
+}
+
+impl ModelField for u8 {
+    fn write(&self, buf: &mut Vec<u8>) {
+        buf.push(*self);
+    }
+    fn read(cur: &mut &[u8]) -> Self {
+        take(cur, 1)[0]
     }
 }
 
@@ -251,6 +262,62 @@ impl CodeLayout {
     }
 }
 
+/// The fixed byte layout of one per-vector code whose levels have *per-position*
+/// widths: level `j` is `widths[j]` bits (`1..=MAX_BITS`), packed in order. The
+/// widths are learned at fit and read off the model, so the same value drives
+/// `byte_len`, `pack`, and `unpack` exactly as [`CodeLayout`] does.
+pub(crate) struct MixedLayout {
+    widths: Vec<u8>,
+}
+
+impl MixedLayout {
+    /// One level per width; `widths[j]` in `1..=CodeLayout::MAX_BITS`.
+    pub(crate) fn new(widths: Vec<u8>) -> Self {
+        debug_assert!(widths
+            .iter()
+            .all(|&b| (1..=CodeLayout::MAX_BITS).contains(&b)));
+        Self { widths }
+    }
+
+    /// Fixed byte length of one code: `ceil(sum(widths) / 8)`.
+    pub(crate) fn byte_len(&self) -> usize {
+        self.widths
+            .iter()
+            .map(|&b| b as usize)
+            .sum::<usize>()
+            .div_ceil(8)
+    }
+
+    /// Fresh codes: bit-pack each row of `levels` (`n x widths.len()`).
+    pub(crate) fn pack(&self, levels: ArrayView2<u32>) -> Vec<Vec<u8>> {
+        debug_assert_eq!(
+            levels.ncols(),
+            self.widths.len(),
+            "levels width != layout widths"
+        );
+        let mut codes = vec![Vec::new(); levels.nrows()];
+        for (code, row) in codes.iter_mut().zip(levels.rows()) {
+            bitpack_into(
+                code,
+                row.iter()
+                    .copied()
+                    .zip(self.widths.iter().map(|&b| b as u32)),
+            );
+        }
+        codes
+    }
+
+    /// Split codes back into the `(n x widths.len())` level matrix.
+    pub(crate) fn unpack(&self, codes: &[&[u8]]) -> Array2<u32> {
+        let d = self.widths.len();
+        let mut flat = Vec::with_capacity(codes.len() * d);
+        for code in codes {
+            unpack_bits_into(code, self.widths.iter().map(|&b| b as u32), &mut flat);
+        }
+        Array2::from_shape_vec((codes.len(), d), flat).unwrap()
+    }
+}
+
 // --- per-vector code engine (private; reached only via CodeLayout) ---------
 //
 // Blocks are appended to each per-vector buffer: bit-packed levels then trailing
@@ -264,7 +331,7 @@ impl CodeLayout {
 fn pack_bits(codes: &mut [Vec<u8>], values: ArrayView2<u32>, bits: u8) {
     debug_assert_eq!(codes.len(), values.nrows());
     for (code, row) in codes.iter_mut().zip(values.rows()) {
-        bitpack_into(code, row.iter().copied(), bits);
+        bitpack_into(code, row.iter().map(|&v| (v, bits as u32)));
     }
 }
 
@@ -282,7 +349,7 @@ fn pack_scalars(codes: &mut [Vec<u8>], columns: &[ArrayView1<f32>]) {
 fn unpack_bits(codes: &[&[u8]], d: usize, bits: u8) -> Array2<u32> {
     let mut flat = Vec::with_capacity(codes.len() * d);
     for code in codes {
-        unpack_bits_into(code, d, bits, &mut flat);
+        unpack_bits_into(code, std::iter::repeat_n(bits as u32, d), &mut flat);
     }
     Array2::from_shape_vec((codes.len(), d), flat).unwrap()
 }
@@ -302,15 +369,14 @@ fn unpack_scalars<const K: usize>(codes: &[&[u8]]) -> [Array1<f32>; K] {
 
 // --- bit-packing engine (sub-byte unsigned codes) --------------------------
 
-/// Append `values`, each in its low `bits` (`1..=8`) bits LSB-first, to `out` --
-/// `ceil(n*bits/8)` bytes. A byte-at-a-time accumulator: cost is ~flat in `bits`,
-/// no per-bit work. The trailing partial byte is flushed so the next appended
-/// block starts byte-aligned.
-fn bitpack_into(out: &mut Vec<u8>, values: impl Iterator<Item = u32>, bits: u8) {
-    let bits = bits as u32;
-    let mask = (1u32 << bits) - 1;
+/// Append each `(value, bits)`, the value in its low `bits` (`1..=8`) bits LSB-first,
+/// to `out` -- `ceil(sum(bits)/8)` bytes. A byte-at-a-time accumulator: cost is ~flat
+/// in `bits`, no per-bit work. The trailing partial byte is flushed so the next
+/// appended block starts byte-aligned.
+fn bitpack_into(out: &mut Vec<u8>, values: impl Iterator<Item = (u32, u32)>) {
     let (mut acc, mut nbits) = (0u64, 0u32);
-    for v in values {
+    for (v, bits) in values {
+        let mask = (1u32 << bits) - 1;
         acc |= ((v & mask) as u64) << nbits; // bits <= 8, nbits < 8 => fits in u64
         nbits += bits;
         while nbits >= 8 {
@@ -324,14 +390,13 @@ fn bitpack_into(out: &mut Vec<u8>, values: impl Iterator<Item = u32>, bits: u8) 
     }
 }
 
-/// Append the `n` values of `bits` bits each packed in `bytes` to `out`. Unpacking
-/// one code into a reused buffer lets callers stream over codes without an
-/// `(n × d)` intermediate.
-fn unpack_bits_into(bytes: &[u8], n: usize, bits: u8, out: &mut Vec<u32>) {
-    let bits = bits as u32;
-    let mask = (1u64 << bits) - 1;
+/// Append the values packed in `bytes`, one per width in `widths`, to `out`.
+/// Unpacking one code into a reused buffer lets callers stream over codes without
+/// an `(n × d)` intermediate.
+fn unpack_bits_into(bytes: &[u8], widths: impl Iterator<Item = u32>, out: &mut Vec<u32>) {
     let (mut acc, mut nbits, mut bi) = (0u64, 0u32, 0usize);
-    for _ in 0..n {
+    for bits in widths {
+        let mask = (1u64 << bits) - 1;
         while nbits < bits {
             acc |= (bytes[bi] as u64) << nbits;
             bi += 1;
@@ -363,12 +428,36 @@ mod tests {
             let max = (1u32 << bits) - 1;
             let values: Vec<u32> = (0..13).map(|i| (i * 7 + 3) % (max + 1)).collect();
             let mut packed = Vec::new();
-            bitpack_into(&mut packed, values.iter().copied(), bits);
+            bitpack_into(&mut packed, values.iter().map(|&v| (v, bits as u32)));
             assert_eq!(packed.len(), (values.len() * bits as usize).div_ceil(8));
             let mut got = Vec::new();
-            unpack_bits_into(&packed, values.len(), bits, &mut got);
+            unpack_bits_into(
+                &packed,
+                std::iter::repeat_n(bits as u32, values.len()),
+                &mut got,
+            );
             assert_eq!(got, values, "bits={bits}");
         }
+    }
+
+    #[test]
+    fn mixed_layout_round_trips_per_position_widths() {
+        // Widths 1..=8 in a scrambled order, values at each position's maximum.
+        let widths: Vec<u8> = vec![3, 8, 1, 5, 2, 7, 4, 6];
+        let maxes: Vec<u32> = widths.iter().map(|&b| (1u32 << b) - 1).collect();
+        let levels = Array2::from_shape_vec((2, 8), [maxes.clone(), vec![0; 8]].concat()).unwrap();
+        let layout = MixedLayout::new(widths);
+        let codes = layout.pack(levels.view());
+        assert_eq!(codes[0].len(), layout.byte_len()); // 36 bits -> 5 bytes
+        assert_eq!(layout.byte_len(), 5);
+        let refs: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
+        assert_eq!(layout.unpack(&refs), levels);
+    }
+
+    #[test]
+    fn model_u8_vec_round_trips() {
+        let bits: Vec<u8> = vec![8, 3, 0, 1];
+        assert_eq!(unpack_model::<Vec<u8>>(&pack_model(bits.clone())), bits);
     }
 
     #[test]
