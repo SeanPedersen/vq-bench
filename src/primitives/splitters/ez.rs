@@ -61,6 +61,12 @@ impl EzSplit {
         (lb, alg)
     }
 
+    /// The segment widths and the funded-axis count `d'` (the columns of U') of a fitted model.
+    pub fn layout(model: &[u8]) -> (Vec<usize>, usize) {
+        let (widths, (basis, ..)) = Self::unpack(model);
+        (widths, basis.ncols())
+    }
+
     fn unpack(model: &[u8]) -> Layout {
         coding::unpack_model(model)
     }

@@ -14,6 +14,11 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    /// Stage `i`'s model inside this pipeline's fitted model.
+    pub(crate) fn stage_model<'m>(&self, model: &'m [u8], i: usize) -> &'m [u8] {
+        unpack_model(model, self.stages.len())[i]
+    }
+
     /// Build a pipeline over input dim `d` from its stages (must be non-empty).
     /// Errors if a stage declares an input dim that mismatches the chain.
     pub fn new(d: usize, stages: Vec<Box<dyn Primitive>>) -> Result<Self> {

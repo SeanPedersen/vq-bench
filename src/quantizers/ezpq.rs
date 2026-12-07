@@ -3,11 +3,16 @@
 //! quantize each with its own 256-codeword k-means codebook. Algorithm 1 of Liberty, Padaki
 //! and Ingber, "Provably Near-Optimal PQ in the Extended Zador Model" (the EZPQ paper).
 
+use std::collections::BTreeMap;
+
 use anyhow::{ensure, Result};
 
 use super::catalog::{get, get_or};
 use crate::math::EZ_CAPACITY;
 use crate::{Center, EzSplit, Kmeans, Params, Pipeline, Quantizer, Split};
+
+/// The `Split` stage's index in [`Ezpq::pipeline`], behind `Center`.
+const SPLIT_STAGE: usize = 1;
 
 /// Codewords per segment: `2^C` for the `C = 8` bits the EZ spline is fitted at.
 const CENTROIDS: usize = 256;
@@ -62,6 +67,20 @@ impl Quantizer for Ezpq {
     }
 
     crate::pipeline_quantizer!();
+
+    /// `d'=419, widths 1×3 2×190 3×12, ALG/LB=1.0040`: the funded axes, how many segments
+    /// have each width, and the certificate, all read off the `EzSplit` model.
+    fn fit_note(&self, model: &[u8]) -> Option<String> {
+        let ez = Split::<EzSplit>::splitter_model(self.0.stage_model(model, SPLIT_STAGE));
+        let (widths, funded) = EzSplit::layout(ez);
+        let (lb, alg) = EzSplit::certificate(ez);
+        let mut counts = BTreeMap::new();
+        for w in widths {
+            *counts.entry(w).or_insert(0) += 1;
+        }
+        let hist: Vec<String> = counts.iter().map(|(w, n)| format!("{w}×{n}")).collect();
+        Some(format!("d'={funded}, widths {}, ALG/LB={:.4}", hist.join(" "), alg / lb))
+    }
 }
 
 #[cfg(test)]
@@ -169,5 +188,33 @@ mod tests {
         let model = codec.fit(v.view(), None);
         assert_eq!(codec.fit(v.view(), None), model);
         assert_eq!(ezpq(1.0, 7, 32).unwrap().fit(v.view(), None), model);
+    }
+
+    /// The note reads back to the fitted layout: its histogram expands to the model's widths,
+    /// `d'` is their sum, and the ratio is `EzSplit::certificate`'s to 4 decimals.
+    #[test]
+    fn fit_note_reports_the_layout_and_certificate() {
+        let v = with_variances(800, &steep(32), 5);
+        let codec = ezpq(2.0, 1, 32).unwrap();
+        let model = codec.fit(v.view(), None);
+        let note = codec.fit_note(&model).unwrap();
+        let ez = Split::<EzSplit>::splitter_model(codec.0.stage_model(&model, SPLIT_STAGE));
+        let (mut widths, funded) = EzSplit::layout(ez);
+        let (lb, alg) = EzSplit::certificate(ez);
+
+        let parts: Vec<&str> = note.split(", ").collect();
+        assert_eq!(parts.len(), 3, "{note}");
+        assert_eq!(parts[0], format!("d'={funded}"));
+        let mut read: Vec<usize> = Vec::new();
+        for bin in parts[1].strip_prefix("widths ").unwrap().split(' ') {
+            let (w, n) = bin.split_once('×').unwrap();
+            read.extend(std::iter::repeat_n(w.parse::<usize>().unwrap(), n.parse().unwrap()));
+        }
+        widths.sort_unstable();
+        assert_eq!(read, widths);
+        assert_eq!(widths.iter().sum::<usize>(), funded);
+        let ratio: f32 = parts[2].strip_prefix("ALG/LB=").unwrap().parse().unwrap();
+        assert!((ratio - alg / lb).abs() < 5e-5, "{ratio} vs {}", alg / lb);
+        assert!(ratio >= 1.0);
     }
 }

@@ -23,6 +23,14 @@ pub struct Split<S: Splitter> {
 }
 
 impl<S: Splitter> Split<S> {
+    /// The splitter's model inside a fitted `Split` model.
+    pub(crate) fn splitter_model(model: &[u8]) -> &[u8] {
+        let mut cur = model;
+        take_len(&mut cur); // the input dim
+        let len = take_len(&mut cur);
+        take(&mut cur, len)
+    }
+
     /// A `Split` whose children are built from the fitted layout:
     /// `factory(branch, branch_dim)` runs once the splitter's model -- hence each
     /// branch's dim -- exists.

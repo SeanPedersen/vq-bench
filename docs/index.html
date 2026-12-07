@@ -384,6 +384,7 @@ function parseDataset(block, meta){
       fit_mem: d.fit_peak_bytes    != null ? d.fit_peak_bytes/1e6    : null,
       enc_mem: d.encode_peak_bytes != null ? d.encode_peak_bytes/1e6 : null,
       fit_s:   d.fit_s ?? null,
+      note:    d.fit_note ?? null,
       enc_s:   d.encode_s ?? null,
       score_avg: su.avg ?? null, score_p50: su.p50 ?? null,
       score_p90: su.p90 ?? null, score_p99: su.p99 ?? null,
@@ -610,15 +611,18 @@ function redraw(){
   const gx = r => acc(xf,r);
   const gy = r => acc(yf,r);
   const ok = (x,y) => x!=null && y!=null && (!xlog||x>0) && (!ylog||y>0);
-  const rows = DATA.rows.filter(r => r.method.toLowerCase().includes(filt) || r.family.toLowerCase().includes(filt));
+  const rows = DATA.rows.filter(r => r.method.toLowerCase().includes(filt) || r.family.toLowerCase().includes(filt)
+    || (r.note || "").toLowerCase().includes(filt));
 
   const traces=[], xs=[], ys=[], seriesMeta=[];
+  // Hover label: the method, plus what its fit chose when it noted anything.
+  const label = r => r.note ? `${r.method}<br>${r.note}` : r.method;
   const hov = `%{text}<br>${FIELDS[xf].label}=%{x:${FIELDS[xf].d3}}<br>${FIELDS[yf].label}=%{y:${FIELDS[yf].d3}}<extra></extra>`;
   if(grp==="family"){
     const fams=[], seen=new Set();
     for(const r of rows){ if(!seen.has(r.family)){ seen.add(r.family); fams.push(r.family); } }
     for(const fam of fams){
-      const pts = rows.filter(r=>r.family===fam).map(r=>[gx(r),gy(r),r.method]).filter(p=>ok(p[0],p[1])).sort((a,b)=>a[0]-b[0]);
+      const pts = rows.filter(r=>r.family===fam).map(r=>[gx(r),gy(r),label(r)]).filter(p=>ok(p[0],p[1])).sort((a,b)=>a[0]-b[0]);
       if(!pts.length) continue;
       pts.forEach(p=>{xs.push(p[0]);ys.push(p[1]);});
       const isW = fam.startsWith("Whitened-");
@@ -634,7 +638,7 @@ function redraw(){
       const x=gx(r), y=gy(r); if(!ok(x,y)) continue;
       xs.push(x); ys.push(y);
       const isW2 = r.family.startsWith("Whitened-");
-      traces.push({x:[x],y:[y],text:[r.method],mode:"markers",name:r.method,legendgroup:r.family,
+      traces.push({x:[x],y:[y],text:[label(r)],mode:"markers",name:r.method,legendgroup:r.family,
         visible:!hiddenSeries.has(r.method),
         marker:{color:famColor[r.family],size:isW2?10:11,symbol:isW2?"square":"circle",
                 line:{width:1,color:"#fff"}},hovertemplate:hov});
@@ -807,6 +811,7 @@ function availableCols(){
   for(const k of DATA.ks) cols.push({key:`r${k}`, label:`R@${k}`, kind:"recall", get:r=>r.recalls[k]});
   if(DATA.hasSos) for(const k of DATA.ks) cols.push({key:`s${k}`, label:`SOS@${k}`, kind:"recall", get:r=>r.sos[k]});
   if(DATA.hasExpSos) for(const k of DATA.ks) for(const t of DATA.temps) cols.push({key:`es${k}@${t}`, label:`expSOS@${k} (τ=${tg(t)})`, kind:"recall", get:r=>r.exp_sos?.[t]?.[k]});
+  if(any(r=>r.note)) cols.push({key:"note", label:"fit note", kind:"text", get:r=>r.note});
   return cols;
 }
 
@@ -866,7 +871,8 @@ function tableHeader(){
 function tableRender(){
   const cols = shownCols();
   const f=document.getElementById("tq").value.toLowerCase();
-  let rs=DATA.rows.filter(r=> r.method.toLowerCase().includes(f) || r.family.toLowerCase().includes(f));
+  let rs=DATA.rows.filter(r=> r.method.toLowerCase().includes(f) || r.family.toLowerCase().includes(f)
+    || (r.note || "").toLowerCase().includes(f));
   const col = cols.find(c=>c.key===tSortKey);
   if(col){
     rs.sort((a,b)=>{
