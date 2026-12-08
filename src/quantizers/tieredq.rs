@@ -3,7 +3,7 @@
 //! residual's error along its centroid, a random rotation inside each bit-width group, and a
 //! per-vector gain search with a stored factor. Every switch on is the native codec's
 //! inner-product model; turning them off one at a time is the ablation. Without a `power`, `fit`
-//! picks the codec's default from the rows' shape (TieredQ #76).
+//! picks the codec's default from the spread of the rows' norms (TieredQ #76).
 
 use anyhow::{ensure, Result};
 use ndarray::{Array2, ArrayView2, Axis};
@@ -15,7 +15,7 @@ use crate::{
     AllocCodebook, AllocRule, Kmeans, KmeansCorrected, Params, Pipeline, Primitive, Quantizer,
 };
 
-/// The `tieredq` family. `power` defaults to TieredQ's weighting for the rate and the rows' shape.
+/// The `tieredq` family. `power` defaults to TieredQ's weighting for the rate and the rows' norms.
 pub struct TieredQ {
     /// Serves encode, score and reconstruct: they read the fitted widths, whatever power chose them.
     serving: Pipeline,
@@ -54,30 +54,17 @@ const MAX_CENTROIDS: usize = 256;
 const FLAT_POWER: f32 = 1.0;
 const FULL_POWER: f32 = 1.5;
 const FLAT_BELOW: f32 = 0.5;
-/// On offset-dominated rows, from `OFFSET_RULE_FROM` bits per dim: `MSE_POWER` up to `FLATTEN_FROM`,
-/// falling linearly to `FLATTEST_POWER` at `FLATTEN_TO` and staying there.
-const OFFSET_RULE_FROM: f32 = 1.5;
-const MSE_POWER: f32 = 1.0;
-const FLATTEST_POWER: f32 = 0.5;
-const FLATTEN_FROM: f32 = 2.0;
-const FLATTEN_TO: f32 = 4.0;
-/// Rows are offset-dominated above both bounds.
+/// The power on rows of varying norm, whose queries TieredQ assumes do not follow the data.
+const VARYING_NORM_POWER: f32 = 0.5;
+/// Rows vary in norm above this spread (standard deviation over mean); unit-norm rows sit at 0.
 const MIN_NORM_CV: f64 = 0.01;
-const MIN_SHARED_OFFSET: f64 = 0.7;
 
-/// Whether rows vary in norm and sit on a large common offset (`|E[x]|^2 / E[|x|^2]`): raw
-/// inner-product sets whose queries need not follow the data. Unit-norm rows never qualify.
-fn offset_dominated(vectors: ArrayView2<f32>) -> bool {
-    let rows = vectors.mapv(f64::from);
-    let squares = rows.mapv(|v| v * v).sum_axis(Axis(1));
-    let norms = squares.mapv(f64::sqrt);
-    let (average_norm, energy) = (norms.mean().unwrap_or(0.0), squares.mean().unwrap_or(0.0));
-    if average_norm <= 0.0 || energy <= 0.0 {
-        return false;
-    }
-    let mean = rows.mean_axis(Axis(0)).expect("rows to measure");
-    let norm_cv = (energy - average_norm * average_norm).max(0.0).sqrt() / average_norm;
-    norm_cv > MIN_NORM_CV && mean.dot(&mean) / energy > MIN_SHARED_OFFSET
+/// Whether the rows' norms vary: raw inner-product sets, as opposed to normalized embeddings.
+fn varying_norms(vectors: ArrayView2<f32>) -> bool {
+    let squares = vectors.mapv(|v| f64::from(v) * f64::from(v)).sum_axis(Axis(1));
+    let average_norm = squares.mapv(f64::sqrt).mean().unwrap_or(0.0);
+    let energy = squares.mean().unwrap_or(0.0);
+    average_norm > 0.0 && (energy - average_norm * average_norm).max(0.0).sqrt() / average_norm > MIN_NORM_CV
 }
 
 impl TieredQ {
@@ -110,12 +97,10 @@ impl TieredQ {
         Pipeline::new(dim, stages)
     }
 
-    /// TieredQ's default allocation power at `bits` per dim for rows that are, or are not,
-    /// offset-dominated.
-    pub fn default_power(bits: f32, offset_dominated: bool) -> f32 {
-        if offset_dominated && bits >= OFFSET_RULE_FROM {
-            let flatten = ((bits - FLATTEN_FROM) / (FLATTEN_TO - FLATTEN_FROM)).clamp(0.0, 1.0);
-            return MSE_POWER - (MSE_POWER - FLATTEST_POWER) * flatten;
+    /// TieredQ's default allocation power at `bits` per dim for rows whose norms do, or do not, vary.
+    pub fn default_power(bits: f32, varying_norms: bool) -> f32 {
+        if varying_norms {
+            return VARYING_NORM_POWER;
         }
         FLAT_POWER + (bits - FLAT_BELOW).clamp(0.0, FULL_POWER - FLAT_POWER)
     }
@@ -158,7 +143,7 @@ impl Quantizer for TieredQ {
         let Some(r) = &self.refit else {
             return self.serving.fit(vectors, queries);
         };
-        let power = Self::default_power(r.bits, offset_dominated(vectors));
+        let power = Self::default_power(r.bits, varying_norms(vectors));
         let ideas = Ideas { power, ..r.ideas };
         Self::pipeline(r.bits, r.max_bits, ideas, r.seed, r.dim)
             .expect("checked at build")
@@ -231,31 +216,24 @@ mod tests {
         assert_eq!(TieredQ::default_power(0.25, false), 1.0);
         assert_eq!(TieredQ::default_power(0.75, false), 1.25);
         assert_eq!(TieredQ::default_power(4.0, false), 1.5);
-        assert_eq!(TieredQ::default_power(1.0, true), 1.5); // below the offset rule
-        assert_eq!(TieredQ::default_power(1.5, true), 1.0);
-        assert_eq!(TieredQ::default_power(3.0, true), 0.75);
-        assert_eq!(TieredQ::default_power(6.0, true), 0.5);
+        for bits in [0.5, 1.0, 4.0] {
+            assert_eq!(TieredQ::default_power(bits, true), 0.5);
+        }
     }
 
-    /// Rows on a large common offset with varying norms are offset-dominated; the same rows
-    /// centered, or scaled to unit norm, are not.
+    /// Rows scaled by varying factors vary in norm; the same rows at unit norm do not.
     #[test]
-    fn offset_dominance_needs_both_an_offset_and_varying_norms() {
-        let spread = blobs(500, 7);
-        let mut offset = spread.clone();
-        offset += 3.0;
-        for (i, mut row) in offset.rows_mut().into_iter().enumerate() {
+    fn varying_norms_are_detected() {
+        let mut v = blobs(500, 7);
+        for (i, mut row) in v.rows_mut().into_iter().enumerate() {
             row *= 0.5 + (i % 7) as f32 * 0.25;
         }
-        assert!(offset_dominated(offset.view()));
-        let centered = &offset - &offset.mean_axis(Axis(0)).unwrap();
-        assert!(!offset_dominated(centered.view()));
-        let mut unit = offset.clone();
-        for mut row in unit.rows_mut() {
+        assert!(varying_norms(v.view()));
+        for mut row in v.rows_mut() {
             let norm = row.dot(&row).sqrt();
             row /= norm;
         }
-        assert!(!offset_dominated(unit.view()));
+        assert!(!varying_norms(v.view()));
     }
 
     /// Without a `power`, fit picks the rows' power: the model is the one fitted at that power
@@ -263,11 +241,10 @@ mod tests {
     #[test]
     fn automatic_power_fits_the_rows_power() {
         let mut v = blobs(600, 8);
-        v += 3.0;
         for (i, mut row) in v.rows_mut().into_iter().enumerate() {
             row *= 0.5 + (i % 7) as f32 * 0.25;
         }
-        assert!(offset_dominated(v.view()));
+        assert!(varying_norms(v.view()));
         let auto = tieredq(&[("bits", json!(4)), ("centroids", json!(8))], 12).unwrap();
         let given = tieredq(&[("bits", json!(4)), ("centroids", json!(8)), ("power", json!(0.5))], 12).unwrap();
         let default = tieredq(&[("bits", json!(4)), ("centroids", json!(8)), ("power", json!(1.5))], 12).unwrap();
