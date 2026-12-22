@@ -167,7 +167,9 @@ fn round_scaled(
 /// levels whose codeword has the smallest angle to `x` and return its factor
 /// `|x|^2 / <x, codeword>`.
 fn gain_search(x: &[f32], sigma: &[f32], books: &[&[f32]], levels: &mut [u32]) -> f32 {
-    let z: Vec<f64> = x.iter().zip(sigma).map(|(&v, &s)| v as f64 / s as f64).collect();
+    let z: Vec<f64> = x.iter().zip(sigma)
+        .map(|(&v, &s)| if s > 0.0 { v as f64 / s as f64 } else { 0.0 })
+        .collect();
     let rms = (z.iter().map(|v| v * v).sum::<f64>() / z.len() as f64).sqrt() + f64::MIN_POSITIVE;
     let mut best = (f64::NEG_INFINITY, 0usize); // (cos^2 * |x|^2, grid point)
     let mut consider = |p: usize, best: &mut (f64, usize)| {
@@ -715,6 +717,20 @@ mod tests {
             let (self_dot, cross) = (x.dot(&x), x.dot(&c));
             assert!((self_dot - cross).abs() < 1e-3 * self_dot.max(1.0), "{self_dot} vs {cross}");
         }
+    }
+
+    /// High-width gain selection must round at every grid point (TieredQ #80).
+    #[test]
+    fn high_width_gain_search_keeps_reconstruction_accuracy() {
+        let v = with_variances(500, &[1.0; 16], 12);
+        let mse = |bits| {
+            let cast = CastAlloc::new(bits, AllocCodebook::Normal, 8).with_rescale();
+            let model = cast.fit(v.view(), None);
+            let codes = cast.encode(&model, v.view());
+            let recon = cast.reconstruct(&model, &refs(&codes), None);
+            (&recon - &v).mapv(|x| x * x).mean().unwrap()
+        };
+        assert!(mse(8.0) < mse(6.0));
     }
 
     /// The gain search never does worse than the unscaled rounding in angle.

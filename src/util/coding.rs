@@ -423,6 +423,149 @@ fn unpack_bits_into(bytes: &[u8], widths: impl Iterator<Item = u32>, out: &mut V
     }
 }
 
+/// A local centroid count, pipeline model and metadata calibration.
+pub(crate) type TieredLocalModel<M> = (usize, M, Array2<f32>);
+
+/// The leading marker distinguishes a routed model from a legacy pipeline model.
+const TIERED_MODEL: u32 = u32::MAX;
+
+pub(crate) fn is_tiered_model(model: &[u8]) -> bool {
+    unpack_model_head::<u32>(model) == TIERED_MODEL
+}
+
+pub(crate) fn pack_tiered_model(
+    coarse: Array2<f32>, locals: Vec<TieredLocalModel<Vec<u8>>>,
+) -> Vec<u8> {
+    let mut out = pack_model((TIERED_MODEL, coarse, locals.len()));
+    for (k, model, calibration) in locals {
+        (k, calibration, model.len()).write(&mut out);
+        out.extend_from_slice(&model);
+    }
+    out
+}
+
+/// Borrow the large pipeline models while reading the routing and calibration tables.
+pub(crate) fn unpack_tiered_model(model: &[u8]) -> (Array2<f32>, Vec<TieredLocalModel<&[u8]>>) {
+    let mut cur = model;
+    let (marker, coarse, count) = <(u32, Array2<f32>, usize)>::read(&mut cur);
+    assert_eq!(marker, TIERED_MODEL);
+    let locals = (0..count).map(|_| {
+        let (k, calibration, len) = <(usize, Array2<f32>, usize)>::read(&mut cur);
+        (k, take(&mut cur, len), calibration)
+    }).collect();
+    assert!(cur.is_empty());
+    (coarse, locals)
+}
+
+/// The leading centroid byte of a TieredQ row.
+pub(crate) fn centroid_index(code: &[u8]) -> usize {
+    code[0] as usize
+}
+
+/// Combine or separate a manifold and its local centroid in the same byte.
+pub(crate) fn shift_centroid(code: &mut [u8], offset: i32) {
+    code[0] = u8::try_from(i32::from(code[0]) + offset).expect("centroid index fits in a byte");
+}
+
+/// TieredQ's correction follows its centroid byte, and its factor trails the levels.
+/// Each is replaced by one affine-quantized byte, with sqrt companding for the factor.
+pub(crate) struct TieredMetadata {
+    centroids: usize,
+    correct: bool,
+    rescale: bool,
+}
+
+impl TieredMetadata {
+    pub(crate) fn new(centroids: usize, correct: bool, rescale: bool) -> Self {
+        Self { centroids, correct, rescale }
+    }
+
+    fn centroid(&self, code: &[u8]) -> usize {
+        if self.centroids == 0 { 0 } else { centroid_index(code) }
+    }
+
+    fn fields(&self, code: &[u8]) -> [f32; 2] {
+        let correction = if self.correct {
+            f32::from_le_bytes(code[1..5].try_into().unwrap())
+        } else { 0.0 };
+        let factor = if self.rescale {
+            f32::from_le_bytes(code[code.len() - 4..].try_into().unwrap()).max(0.0).sqrt()
+        } else { 0.0 };
+        [correction, factor]
+    }
+
+    /// Fit fixed per-centroid ranges; unseen centroids use the global range.
+    pub(crate) fn calibrate(&self, codes: &[Vec<u8>]) -> Array2<f32> {
+        if !self.correct && !self.rescale {
+            return Array2::zeros((0, 0));
+        }
+        let k = self.centroids.max(1);
+        let mut ranges = Array2::from_shape_fn((k + 1, 4), |(_, j)| {
+            if j % 2 == 0 { f32::INFINITY } else { f32::NEG_INFINITY }
+        });
+        for code in codes {
+            let fields = self.fields(code);
+            for i in [self.centroid(code), k] {
+                for (j, value) in fields.into_iter().enumerate() {
+                    ranges[[i, 2 * j]] = ranges[[i, 2 * j]].min(value);
+                    ranges[[i, 2 * j + 1]] = ranges[[i, 2 * j + 1]].max(value);
+                }
+            }
+        }
+        for i in 0..k {
+            for j in 0..2 {
+                if ranges[[i, 2 * j]].is_infinite() {
+                    ranges[[i, 2 * j]] = ranges[[k, 2 * j]];
+                    ranges[[i, 2 * j + 1]] = ranges[[k, 2 * j + 1]];
+                }
+                ranges[[i, 2 * j + 1]] = (ranges[[i, 2 * j + 1]] - ranges[[i, 2 * j]]) / 255.0;
+            }
+        }
+        ranges.slice(ndarray::s![..k, ..]).to_owned()
+    }
+
+    pub(crate) fn compress(&self, mut code: Vec<u8>, calibration: &Array2<f32>) -> Vec<u8> {
+        if calibration.is_empty() {
+            return code;
+        }
+        let values = self.fields(&code);
+        let row = calibration.row(self.centroid(&code));
+        let quantize = |j: usize| {
+            let step = row[2 * j + 1];
+            if step > 0.0 {
+                ((values[j] - row[2 * j]) / step).round().clamp(0.0, 255.0) as u8
+            } else {
+                0
+            }
+        };
+        if self.rescale {
+            code.truncate(code.len() - 4);
+            code.push(quantize(1));
+        }
+        if self.correct {
+            code.splice(1..5, [quantize(0)]);
+        }
+        code
+    }
+
+    pub(crate) fn expand(&self, mut code: Vec<u8>, calibration: &Array2<f32>) -> Vec<u8> {
+        if calibration.is_empty() {
+            return code;
+        }
+        let row = calibration.row(self.centroid(&code));
+        let decode = |j: usize, value: u8| row[2 * j] + row[2 * j + 1] * f32::from(value);
+        if self.rescale {
+            let q = code.pop().unwrap();
+            code.extend_from_slice(&decode(1, q).powi(2).to_le_bytes());
+        }
+        if self.correct {
+            let correction = decode(0, code[1]);
+            code.splice(1..2, correction.to_le_bytes());
+        }
+        code
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
