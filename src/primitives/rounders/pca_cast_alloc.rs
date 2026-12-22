@@ -71,8 +71,8 @@ impl Primitive for PcaCastAlloc {
         &self, model: &[u8], queries: ArrayView2<f32>, codes: &[&[u8]],
         child_scores: Option<ArrayView2<f32>>,
     ) -> Array2<f32> {
-        let (basis, child) = coding::unpack_half_projection(model);
-        self.projected.score(child, Self::project(queries, basis.view()).view(), codes, child_scores)
+        let (projected, child) = coding::project_half_projection(model, queries);
+        self.projected.score(child, projected.view(), codes, child_scores)
     }
 
     fn code_bytes(&self, model: &[u8], _in_dim: usize) -> Option<usize> {

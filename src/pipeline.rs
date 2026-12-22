@@ -74,7 +74,7 @@ fn pack_model(stage_models: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Unpack `n_stages` per-stage model slices.
-fn unpack_model(model: &[u8], n_stages: usize) -> Vec<&[u8]> {
+pub(crate) fn unpack_model(model: &[u8], n_stages: usize) -> Vec<&[u8]> {
     let mut cur = model;
     (0..n_stages)
         .map(|_| {

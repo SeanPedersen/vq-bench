@@ -15,10 +15,10 @@ use rayon::prelude::*;
 use super::catalog::{get, get_or, FromParam};
 use super::tc::Tc;
 use crate::coding::{self, CodeLayout, TieredFormat, TieredLocalModel, TieredMetadata};
-use crate::math;
+use crate::{codebooks, math, pipeline};
 use crate::{
-    AllocCodebook, AllocRule, Center, Kmeans, KmeansCorrected, Params, PcaCastAlloc, Pipeline,
-    Primitive, Quantizer,
+    AllocCodebook, AllocRule, CastAlloc, Center, Kmeans, KmeansCorrected, Params, PcaCastAlloc,
+    PcaRotate, Pipeline, Primitive, Quantizer,
 };
 
 /// The `tieredq` family. `power` defaults to TieredQ's weighting for the rate and the rows' norms.
@@ -56,6 +56,21 @@ pub struct Ideas {
     pub rotate: bool,
     /// Search a per-vector gain and store the unbiasing factor.
     pub rescale: bool,
+}
+
+/// Per-manifold context shared by the direct scoring and encoding paths.
+#[derive(Clone, Copy)]
+struct LocalSpec {
+    manifold: usize,
+    manifolds: usize,
+    fused: bool,
+    format: TieredFormat,
+}
+
+impl LocalSpec {
+    fn centroid_offset(self) -> usize {
+        if self.manifolds > 1 { self.manifold * (256 / self.manifolds) } else { 0 }
+    }
 }
 
 /// The most centroids a one-byte index addresses (`Kmeans`' cap).
@@ -212,11 +227,105 @@ impl TieredQ {
         let pipe = self.local_pipeline(k, m, self.power(v), self.fused);
         let model = pipe.fit(v, q);
         let calibration = if self.format == TieredFormat::Compact && (self.refit.ideas.correct || self.refit.ideas.rescale) {
-            self.metadata(k, self.format).calibrate(&pipe.encode(&model, v))
+            let empty = Array2::zeros((0, 0));
+            let spec = LocalSpec { manifold: m, manifolds: 1, fused: self.fused, format: TieredFormat::Raw };
+            let starts: Vec<usize> = (0..v.nrows()).step_by(2048).collect();
+            let raw_codes: Vec<Vec<u8>> = starts.par_iter().flat_map(|&start| {
+                let slice = v.slice(ndarray::s![start..(start + 2048).min(v.nrows()), ..]);
+                if self.fused {
+                    self.encode_local_fused((k, model.as_slice(), &empty), spec, slice)
+                } else {
+                    pipe.encode(&model, slice)
+                }
+            }).collect();
+            self.metadata(k, self.format).calibrate(&raw_codes)
         } else {
             Array2::zeros((0, 0))
         };
         (k, model, calibration)
+    }
+
+    /// Encode one manifold's rows directly on the fused path: projects centroids once (`k x kept`)
+    /// so `<r - r_hat, c>` is evaluated in projected space without reconstructing `n x d`.
+    fn encode_local_fused(
+        &self, local: (usize, &[u8], &Array2<f32>), spec: LocalSpec, vectors: ArrayView2<f32>,
+    ) -> Vec<Vec<u8>> {
+        let (k, local_model, calibration) = local;
+        let (kmeans_model, residual_model) = self.local_stage_models(local_model, k);
+        let parts = pipeline::unpack_model(residual_model, 2);
+        let mean: ndarray::Array1<f32> = coding::unpack_model(parts[0]);
+        let (basis, cast_model) = coding::unpack_half_projection(parts[1]);
+        let kept = basis.ncols();
+        let n = vectors.nrows();
+        let mut proj = if kept == 0 {
+            Array2::zeros((n, 0))
+        } else {
+            math::matmul(vectors, basis.view())
+        };
+        let mu_proj: Vec<f32> = if kept == 0 {
+            Vec::new()
+        } else {
+            mean.dot(&basis).to_vec()
+        };
+        let (cids, x_dot_c, c_norms, c_dot_mu, c_proj) = if let Some(km) = kmeans_model {
+            let (_dim, centroids): (usize, Array2<f32>) = coding::unpack_model(km);
+            let (cids, x_dot_c) = math::nearest_centroid_and_dots(vectors, centroids.view());
+            let c_norms: Vec<f32> = centroids.rows().into_iter().map(|c| c.dot(&c)).collect();
+            let c_dot_mu: Vec<f32> = centroids.dot(&mean).to_vec();
+            let c_proj = if kept == 0 {
+                Array2::zeros((centroids.nrows(), 0))
+            } else {
+                math::matmul(centroids.view(), basis.view())
+            };
+            for (i, mut row) in proj.rows_mut().into_iter().enumerate() {
+                let c_row = c_proj.row(cids[i] as usize);
+                for j in 0..kept {
+                    row[j] -= c_row[j] + mu_proj[j];
+                }
+            }
+            (Some(cids), Some(x_dot_c), c_norms, c_dot_mu, c_proj)
+        } else {
+            for mut row in proj.rows_mut() {
+                for j in 0..kept {
+                    row[j] -= mu_proj[j];
+                }
+            }
+            (None, None, Vec::new(), Vec::new(), Array2::zeros((0, 0)))
+        };
+        let cast = self.cast_stage(spec.manifold, true);
+        let (levels, factors, widths, sigmas) = cast.encode_levels_and_factors(cast_model, proj.view());
+        let has_correct = self.refit.ideas.correct && k > 0;
+        let normal_books: Vec<Vec<f32>> = if has_correct {
+            (0..=self.refit.max_bits)
+                .map(|b| if b > 0 { codebooks::lloyd_max_normal(1usize << b) } else { Vec::new() })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let sigma_slice = sigmas.as_slice().unwrap();
+        let metadata = self.metadata(k, spec.format);
+        let offset = spec.centroid_offset();
+        (0..n).map(|i| {
+            let cid = cids.as_ref().map_or(0, |ids| ids[i] as usize);
+            let factor = factors.as_ref().map_or(1.0, |f| f[i]);
+            let lv_row = levels.row(i);
+            let lv_slice = lv_row.as_slice().unwrap();
+            let corr = if has_correct {
+                let c_row = c_proj.row(cid);
+                let c_slice = c_row.as_slice().unwrap();
+                let mut y_dot_c = 0.0f64;
+                for j in 0..kept {
+                    let lv = normal_books[widths[j] as usize][lv_slice[j] as usize];
+                    y_dot_c += f64::from(lv) * f64::from(sigma_slice[j]) * f64::from(c_slice[j]);
+                }
+                let r_dot_c = f64::from(x_dot_c.as_ref().unwrap()[i]) - f64::from(c_norms[cid]);
+                let r_hat_dot_c = f64::from(c_dot_mu[cid]) + f64::from(factor) * y_dot_c;
+                (r_dot_c - r_hat_dot_c) as f32
+            } else {
+                0.0
+            };
+            metadata.write_row(cid, offset, corr, factor, lv_slice, &widths, calibration)
+        }).collect()
     }
 
     fn metadata(&self, k: usize, format: TieredFormat) -> TieredMetadata {
@@ -244,6 +353,96 @@ impl TieredQ {
             }
             metadata.expand(code, calibration)
         }).collect()
+    }
+
+    fn cast_stage(&self, m: usize, fused: bool) -> CastAlloc {
+        let r = self.refit;
+        let mut cast = Tc::cast(
+            r.bits, AllocRule::Normal, AllocCodebook::Normal, r.max_bits, r.ideas.power,
+        ).expect("checked at build");
+        if r.ideas.rotate && !fused {
+            cast = cast.with_rotation(r.seed ^ m as u64);
+        }
+        if r.ideas.rescale {
+            cast = cast.with_rescale();
+        }
+        cast
+    }
+
+    /// Borrow the stage models of one local pipeline (`kmeans`, `center`, residual payload).
+    fn local_stage_models<'m>(&self, local_model: &'m [u8], k: usize) -> (Option<&'m [u8]>, &'m [u8]) {
+        if k == 0 {
+            (None, local_model)
+        } else if self.refit.ideas.correct {
+            let kc = pipeline::unpack_model(local_model, 1)[0];
+            let (km, res) = KmeansCorrected::models(kc);
+            (Some(km), res)
+        } else {
+            let parts = pipeline::unpack_model(local_model, 2);
+            (Some(parts[0]), parts[1])
+        }
+    }
+
+    fn score_local(
+        &self, local: &TieredLocalModel<&[u8]>, spec: LocalSpec,
+        queries: ArrayView2<f32>, codes: &[&[u8]], ids: Option<&[usize]>, out: &mut Array2<f32>,
+    ) {
+        let &(k, local_model, ref calibration) = local;
+        let (kmeans_model, residual_model) = self.local_stage_models(local_model, k);
+        let (center_model, luts) = if spec.fused {
+            let parts = pipeline::unpack_model(residual_model, 2);
+            let (q_proj, cast_model) = coding::project_half_projection(parts[1], queries);
+            let cast = self.cast_stage(spec.manifold, true);
+            (parts[0], cast.packed_luts(cast_model, q_proj.view()))
+        } else {
+            let parts = pipeline::unpack_model(residual_model, 3);
+            let mut q_proj = queries.to_owned();
+            PcaRotate::default().apply_queries(parts[1], &mut q_proj);
+            let cast = self.cast_stage(spec.manifold, false);
+            (parts[0], cast.packed_luts(parts[2], q_proj.view()))
+        };
+        let metadata = self.metadata(k, spec.format);
+        let offset = spec.centroid_offset();
+        let has_correct = self.refit.ideas.correct && k > 0;
+        let has_rescale = self.refit.ideas.rescale;
+        for (qi, lut) in luts.iter().enumerate() {
+            let q = queries.row(qi);
+            let q_std = q.as_standard_layout();
+            let q_slice = q_std.as_slice().unwrap();
+            let q_mean = coding::vec_dot(center_model, q_slice);
+            let out_row = out.row_mut(qi).into_slice().expect("row-major scores");
+            if let Some(km) = kmeans_model {
+                let (mut q_cen, norms) = Kmeans::centroid_dots_and_norms(km, q_slice);
+                let q_cw: Vec<f32> = if has_correct {
+                    q_cen.iter().zip(&norms)
+                        .map(|(&d, &norm)| if norm > 0.0 { d / norm } else { 0.0 })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                for d in &mut q_cen { *d += q_mean; }
+                let eval = |code: &[u8]| {
+                    let (cid, corr, factor, payload) = metadata.parse_row(code, calibration, offset);
+                    let base = q_cen[cid] + if has_correct { q_cw[cid] * corr } else { 0.0 };
+                    let s = lut.score_payload(payload);
+                    base + if has_rescale { factor * s } else { s }
+                };
+                match ids {
+                    Some(ids) => for &i in ids { out_row[i] = eval(codes[i]); },
+                    None => for (dst, &code) in out_row.iter_mut().zip(codes) { *dst = eval(code); },
+                }
+            } else {
+                let eval = |code: &[u8]| {
+                    let (_, _, factor, payload) = metadata.parse_row(code, calibration, 0);
+                    let s = lut.score_payload(payload);
+                    q_mean + if has_rescale { factor * s } else { s }
+                };
+                match ids {
+                    Some(ids) => for &i in ids { out_row[i] = eval(codes[i]); },
+                    None => for (dst, &code) in out_row.iter_mut().zip(codes) { *dst = eval(code); },
+                }
+            }
+        }
     }
 
     /// TieredQ's default allocation power at `bits` per dim for rows whose norms do, or do not, vary.
@@ -349,6 +548,11 @@ impl Quantizer for TieredQ {
             return self.serving.encode(model, vectors);
         }
         let (format, fused, coarse, locals) = coding::unpack_tiered_model(model);
+        if locals.len() == 1 && fused {
+            let (k, local_model, ref calibration) = locals[0];
+            let spec = LocalSpec { manifold: 0, manifolds: 1, fused: true, format };
+            return self.encode_local_fused((k, local_model, calibration), spec, vectors);
+        }
         let groups = if locals.len() == 1 {
             vec![(0..vectors.nrows()).collect()]
         } else {
@@ -359,15 +563,24 @@ impl Quantizer for TieredQ {
             if ids.is_empty() {
                 continue;
             }
-            let pipe = self.local_pipeline(*k, m, self.refit.ideas.power, fused);
-            let codes = pipe.encode(model, vectors.select(Axis(0), ids).view());
-            let metadata = self.metadata(*k, format);
-            for (&i, code) in ids.iter().zip(codes) {
-                let mut code = metadata.compress(code, calibration);
-                if locals.len() > 1 {
-                    coding::shift_centroid(&mut code, (m * (256 / locals.len())) as i32);
+            if fused {
+                let spec = LocalSpec { manifold: m, manifolds: locals.len(), fused: true, format };
+                let sub = vectors.select(Axis(0), ids);
+                let codes = self.encode_local_fused((*k, model, calibration), spec, sub.view());
+                for (&i, code) in ids.iter().zip(codes) {
+                    out[i] = code;
                 }
-                out[i] = code;
+            } else {
+                let pipe = self.local_pipeline(*k, m, self.refit.ideas.power, false);
+                let codes = pipe.encode(model, vectors.select(Axis(0), ids).view());
+                let metadata = self.metadata(*k, format);
+                for (&i, code) in ids.iter().zip(codes) {
+                    let mut code = metadata.compress(code, calibration);
+                    if locals.len() > 1 {
+                        coding::shift_centroid(&mut code, (m * (256 / locals.len())) as i32);
+                    }
+                    out[i] = code;
+                }
             }
         }
         out
@@ -400,18 +613,17 @@ impl Quantizer for TieredQ {
             return self.serving.score(model, queries, codes, None);
         }
         let (format, fused, _, locals) = coding::unpack_tiered_model(model);
-        let groups = self.route_codes(&locals, codes);
         let mut out = Array2::zeros((queries.nrows(), codes.len()));
+        if locals.len() == 1 {
+            let spec = LocalSpec { manifold: 0, manifolds: 1, fused, format };
+            self.score_local(&locals[0], spec, queries, codes, None, &mut out);
+            return out;
+        }
+        let groups = self.route_codes(&locals, codes);
         for (m, (ids, local)) in groups.iter().zip(&locals).enumerate() {
-            if ids.is_empty() {
-                continue;
-            }
-            let pipe = self.local_pipeline(local.0, m, self.refit.ideas.power, fused);
-            let codes = self.local_codes(local, m, locals.len(), codes, ids, format);
-            let refs: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
-            let scores = pipe.score(local.1, queries, &refs, None);
-            for (&i, col) in ids.iter().zip(scores.columns()) {
-                out.column_mut(i).assign(&col);
+            if !ids.is_empty() {
+                let spec = LocalSpec { manifold: m, manifolds: locals.len(), fused, format };
+                self.score_local(local, spec, queries, codes, Some(ids), &mut out);
             }
         }
         out
@@ -526,12 +738,27 @@ mod tests {
         let v = blobs(400, 2);
         let q: Array2<f32> = math::gaussian(&mut math::seed(3), (6, 12));
         for switches in LADDER {
-            let codec = tieredq(&rung(2.0, switches, 8), 12).unwrap();
-            let model = codec.fit(v.view(), None);
-            let codes = codec.encode(&model, v.view());
-            let r = refs(&codes);
-            let recon = codec.reconstruct(&model, &r);
-            assert_close(&codec.score(&model, q.view(), &r), &q.dot(&recon.t()), 1e-3);
+            for fused in [false, true] {
+                for meta in ["f32", "f16", "compact"] {
+                    let mut pairs = rung(2.0, switches, 8);
+                    pairs.push(("fused", json!(fused)));
+                    pairs.push(("metadata", json!(meta)));
+                    pairs.push(("manifolds", json!(1)));
+                    let codec = tieredq(&pairs, 12).unwrap();
+                    let model = codec.fit(v.view(), None);
+                    let codes = codec.encode(&model, v.view());
+                    let r = refs(&codes);
+                    let recon = codec.reconstruct(&model, &r);
+                    let want = q.dot(&recon.t());
+                    assert_close(&codec.score(&model, q.view(), &r), &want, 1e-3);
+                    // Single-query path matches batched scoring and reconstruction.
+                    assert_close(
+                        &codec.score(&model, q.slice(ndarray::s![0..1, ..]), &r),
+                        &want.slice(ndarray::s![0..1, ..]).to_owned(),
+                        1e-3,
+                    );
+                }
+            }
         }
     }
 

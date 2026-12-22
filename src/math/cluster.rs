@@ -16,7 +16,42 @@ use super::linalg::matmul;
 /// so the argmin is over `‖c‖² − 2⟨p,c⟩`.
 pub fn nearest_centroid(points: ArrayView2<f32>, centroids: ArrayView2<f32>) -> Array1<u32> {
     let norms: Array1<f32> = centroids.rows().into_iter().map(|c| c.dot(&c)).collect();
-    Array1::from(assign(points, centroids.t(), norms.as_slice().unwrap()))
+    let norms_slice = norms.as_slice().unwrap();
+    let n = points.nrows();
+    if n < 2048 || rayon::current_num_threads() <= 1 {
+        return Array1::from(assign(points, centroids.t(), norms_slice));
+    }
+    const BLOCK_ROWS: usize = 512;
+    let transposed = centroids.t().as_standard_layout().to_owned();
+    let starts: Vec<usize> = (0..n).step_by(BLOCK_ROWS).collect();
+    let blocks: Vec<Vec<u32>> = starts.par_iter().map(|&start| {
+        assign(points.slice(s![start..(start + BLOCK_ROWS).min(n), ..]), transposed.view(), norms_slice)
+    }).collect();
+    Array1::from(blocks.into_iter().flatten().collect::<Vec<_>>())
+}
+
+/// Nearest centroid index and `<point, centroid>` for each row from one GEMM.
+pub fn nearest_centroid_and_dots(
+    points: ArrayView2<f32>, centroids: ArrayView2<f32>,
+) -> (Array1<u32>, Array1<f32>) {
+    let norms: Vec<f32> = centroids.rows().into_iter().map(|c| c.dot(&c)).collect();
+    let dots = matmul(points, centroids.t());
+    let mut ids = Vec::with_capacity(points.nrows());
+    let mut best_dots = Vec::with_capacity(points.nrows());
+    for row in dots.outer_iter() {
+        let (mut best, mut best_val, mut best_dot) = (0usize, f32::INFINITY, 0.0f32);
+        for (k, &dot) in row.iter().enumerate() {
+            let val = norms[k] - 2.0 * dot;
+            if val < best_val {
+                best_val = val;
+                best = k;
+                best_dot = dot;
+            }
+        }
+        ids.push(best as u32);
+        best_dots.push(best_dot);
+    }
+    (Array1::from(ids), Array1::from(best_dots))
 }
 
 /// Nearest-centroid assignment via one matrix multiplication over a bounded row block.

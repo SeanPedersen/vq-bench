@@ -320,30 +320,6 @@ impl MixedLayout {
         codes
     }
 
-    /// Score one packed row directly against concatenated per-coordinate lookup tables.
-    /// A trailing scalar, when present, multiplies the lookup sum.
-    pub(crate) fn score_lut(&self, code: &[u8], lut: &[f32]) -> f32 {
-        debug_assert!(self.scalars <= 1);
-        let (mut acc, mut available, mut at) = (0u32, 0u8, 0usize);
-        let (mut score, mut offset) = (0.0, 0usize);
-        for &bits in &self.widths {
-            if available < bits {
-                acc |= u32::from(code[at]) << available;
-                at += 1;
-                available += 8;
-            }
-            let count = 1usize << bits;
-            score += lut[offset + (acc as usize & (count - 1))];
-            acc >>= bits;
-            available -= bits;
-            offset += count;
-        }
-        if self.scalars == 1 {
-            score *= f32::from_le_bytes(code[code.len() - 4..].try_into().unwrap());
-        }
-        score
-    }
-
     /// Split codes back into the `(n x widths.len())` level matrix and the `K` scalar
     /// columns.
     pub(crate) fn unpack<const K: usize>(&self, codes: &[&[u8]]) -> (Array2<u32>, [Array1<f32>; K]) {
@@ -356,6 +332,172 @@ impl MixedLayout {
         let levels = Array2::from_shape_vec((codes.len(), d), flat).unwrap();
         (levels, unpack_scalars::<K>(codes))
     }
+}
+
+/// Per-query compiled lookup tables for branchless scoring directly over packed `MixedLayout`
+/// payloads: contiguous 8-bit bytes and nibble-aligned 4-bit groups become flat slice scans,
+/// and remaining fields split into 1-byte and 2-byte unaligned loads.
+pub(crate) struct PackedLut {
+    table: Vec<f32>,
+    byte_runs: Vec<(usize, usize, usize)>,
+    nibble_runs: Vec<(usize, usize, usize)>,
+    bits1: Vec<(u32, u8, u8, u32)>,
+    bits2: Vec<(u32, u8, u16, u32)>,
+}
+
+impl PackedLut {
+    /// Build a grouped scanner from per-position widths (`1..=8`) and concatenated per-coord LUTs.
+    pub(crate) fn new(widths: &[u8], raw_lut: &[f32]) -> Self {
+        let mut table = Vec::with_capacity(raw_lut.len() + widths.len() * 8);
+        let mut byte_runs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut nibble_runs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut bits1 = Vec::new();
+        let mut bits2 = Vec::new();
+        let (mut i, mut bit_pos, mut raw_off) = (0usize, 0usize, 0usize);
+        while i < widths.len() {
+            if bit_pos.is_multiple_of(8) {
+                let byte_idx = bit_pos / 8;
+                if widths[i] == 8 {
+                    let lut_start = table.len();
+                    table.extend_from_slice(&raw_lut[raw_off..raw_off + 256]);
+                    match byte_runs.last_mut() {
+                        Some((start, count, _)) if *start + *count == byte_idx => *count += 1,
+                        _ => byte_runs.push((byte_idx, 1, lut_start)),
+                    }
+                    i += 1;
+                    bit_pos += 8;
+                    raw_off += 256;
+                    continue;
+                }
+                if let Some((i1, o1, lo)) = Self::take_nibble(widths, raw_lut, i, raw_off) {
+                    if let Some((i2, o2, hi)) = Self::take_nibble(widths, raw_lut, i1, o1) {
+                        let lut_start = table.len();
+                        table.extend_from_slice(&lo);
+                        table.extend_from_slice(&hi);
+                        match nibble_runs.last_mut() {
+                            Some((start, count, _)) if *start + *count == byte_idx => *count += 1,
+                            _ => nibble_runs.push((byte_idx, 1, lut_start)),
+                        }
+                        i = i2;
+                        bit_pos += 8;
+                        raw_off = o2;
+                        continue;
+                    }
+                }
+            }
+            let w = widths[i];
+            let count = 1usize << w;
+            let byte_idx = (bit_pos / 8) as u32;
+            let shift = (bit_pos % 8) as u8;
+            let lut_off = table.len() as u32;
+            table.extend_from_slice(&raw_lut[raw_off..raw_off + count]);
+            if shift + w <= 8 {
+                bits1.push((byte_idx, shift, ((1u16 << w) - 1) as u8, lut_off));
+            } else {
+                bits2.push((byte_idx, shift, (1u16 << w) - 1, lut_off));
+            }
+            i += 1;
+            bit_pos += w as usize;
+            raw_off += count;
+        }
+        Self { table, byte_runs, nibble_runs, bits1, bits2 }
+    }
+
+    /// Fold a prefix of `widths[i..]` whose widths sum to 4 bits into one 16-entry LUT.
+    fn take_nibble(
+        widths: &[u8], raw_lut: &[f32], start: usize, start_off: usize,
+    ) -> Option<(usize, usize, [f32; 16])> {
+        let mut i = start;
+        let mut off = start_off;
+        let mut total = 0u8;
+        let mut out = [0.0f32; 16];
+        let mut filled = 1usize;
+        while i < widths.len() && total < 4 {
+            let w = widths[i];
+            if total + w > 4 { return None; }
+            let count = 1usize << w;
+            let vals = &raw_lut[off..off + count];
+            if filled == 1 {
+                out[..count].copy_from_slice(vals);
+            } else {
+                for (hi, &v) in vals.iter().enumerate().rev() {
+                    let dst = hi * filled;
+                    for lo in 0..filled {
+                        out[dst + lo] = out[lo] + v;
+                    }
+                }
+            }
+            filled *= count;
+            total += w;
+            off += count;
+            i += 1;
+        }
+        (total == 4).then_some((i, off, out))
+    }
+
+    /// Score one packed payload (levels only, no trailing scalar).
+    #[inline]
+    pub(crate) fn score_payload(&self, code: &[u8]) -> f32 {
+        let mut score = 0.0f32;
+        for &(byte_start, count, lut_start) in &self.byte_runs {
+            let lut = &self.table[lut_start..lut_start + count * 256];
+            for (chunk, &b) in lut.as_chunks::<256>().0.iter().zip(&code[byte_start..byte_start + count]) {
+                score += chunk[b as usize];
+            }
+        }
+        for &(byte_start, count, lut_start) in &self.nibble_runs {
+            let lut = &self.table[lut_start..lut_start + count * 32];
+            for (chunk, &b) in lut.as_chunks::<32>().0.iter().zip(&code[byte_start..byte_start + count]) {
+                score += chunk[(b & 0x0f) as usize] + chunk[16 + (b >> 4) as usize];
+            }
+        }
+        for &(byte_idx, shift, mask, lut_off) in &self.bits1 {
+            let v = (code[byte_idx as usize] >> shift) & mask;
+            score += self.table[lut_off as usize + v as usize];
+        }
+        for &(byte_idx, shift, mask, lut_off) in &self.bits2 {
+            let idx = byte_idx as usize;
+            let word = u16::from_le_bytes([code[idx], code[idx + 1]]);
+            let v = (word >> shift) & mask;
+            score += self.table[lut_off as usize + v as usize];
+        }
+        score
+    }
+}
+
+/// Stream `<query, row_r>` and `||row_r||^2` directly off a serialized `Array2<f32>`
+/// without copying the matrix.
+pub(crate) fn matrix_dots_and_norms(cur: &mut &[u8], query: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let (rows, cols) = (usize::read(cur), usize::read(cur));
+    debug_assert_eq!(cols, query.len());
+    let bytes = take(cur, rows * cols * 4);
+    let mut dots = Vec::with_capacity(rows);
+    let mut norms = Vec::with_capacity(rows);
+    let row_bytes = cols * 4;
+    for r in 0..rows {
+        let chunks = bytes[r * row_bytes..(r + 1) * row_bytes].as_chunks::<4>().0;
+        let (mut dot, mut norm) = (0.0f32, 0.0f32);
+        for (&b, &q) in chunks.iter().zip(query) {
+            let c = f32::from_le_bytes(b);
+            dot += q * c;
+            norm += c * c;
+        }
+        dots.push(dot);
+        norms.push(norm);
+    }
+    (dots, norms)
+}
+
+/// Stream `<query, vec>` directly off a serialized `Array1<f32>` without allocating it.
+pub(crate) fn vec_dot(model: &[u8], query: &[f32]) -> f32 {
+    let mut cur = model;
+    let n = usize::read(&mut cur);
+    debug_assert_eq!(n, query.len());
+    let bytes = take(&mut cur, n * 4);
+    debug_assert!(cur.is_empty());
+    bytes.as_chunks::<4>().0.iter().zip(query)
+        .map(|(&b, &q)| f32::from_le_bytes(b) * q)
+        .sum()
 }
 
 // --- per-vector code engine (private; reached only via CodeLayout) ---------
@@ -472,12 +614,52 @@ fn half_projection_parts(model: &[u8]) -> (usize, usize, &[u8], &[u8]) {
 
 pub(crate) fn unpack_half_projection(model: &[u8]) -> (Array2<f32>, &[u8]) {
     let (rows, cols, matrix, child) = half_projection_parts(model);
-    let halves: Vec<half::f16> = matrix.as_chunks::<2>().0.iter()
-        .map(|&b| half::f16::from_bits(u16::from_le_bytes(b)))
-        .collect();
-    let mut values = vec![0.0; halves.len()];
-    halves.convert_to_f32_slice(&mut values);
+    let mut values = vec![0.0f32; rows * cols];
+    let mut buf = [half::f16::ZERO; 1024];
+    for (chunk_in, chunk_out) in matrix.as_chunks::<2>().0.chunks(1024).zip(values.chunks_mut(1024)) {
+        for (dst, &b) in buf[..chunk_in.len()].iter_mut().zip(chunk_in) {
+            *dst = half::f16::from_bits(u16::from_le_bytes(b));
+        }
+        buf[..chunk_in.len()].convert_to_f32_slice(chunk_out);
+    }
     (Array2::from_shape_vec((rows, cols), values).unwrap(), child)
+}
+
+/// Project `queries` (`n_q × rows`) by the stored binary16 basis (`rows × cols`) without
+/// materializing the full `f32` matrix when `n_q` is small.
+pub(crate) fn project_half_projection<'m>(
+    model: &'m [u8], queries: ArrayView2<f32>,
+) -> (Array2<f32>, &'m [u8]) {
+    let (rows, cols, matrix, child) = half_projection_parts(model);
+    if cols == 0 || queries.nrows() == 0 {
+        return (Array2::zeros((queries.nrows(), cols)), child);
+    }
+    if queries.nrows() >= 8 {
+        let (basis, child) = unpack_half_projection(model);
+        return (crate::math::matmul(queries, basis.view()), child);
+    }
+    let mut out = Array2::<f32>::zeros((queries.nrows(), cols));
+    let mut half_row = vec![half::f16::ZERO; cols];
+    let mut f32_row = vec![0.0f32; cols];
+    let row_bytes = cols * 2;
+    let out_slice = out.as_slice_mut().unwrap();
+    for r in 0..rows {
+        let src = &matrix[r * row_bytes..(r + 1) * row_bytes];
+        for (dst, &b) in half_row.iter_mut().zip(src.as_chunks::<2>().0) {
+            *dst = half::f16::from_bits(u16::from_le_bytes(b));
+        }
+        half_row.convert_to_f32_slice(&mut f32_row);
+        for qi in 0..queries.nrows() {
+            let q = queries[[qi, r]];
+            if q != 0.0 {
+                let dst = &mut out_slice[qi * cols..(qi + 1) * cols];
+                for (acc, &v) in dst.iter_mut().zip(&f32_row) {
+                    *acc += q * v;
+                }
+            }
+        }
+    }
+    (out, child)
 }
 
 pub(crate) fn half_projection_child(model: &[u8]) -> (usize, &[u8]) {
@@ -702,10 +884,71 @@ impl TieredMetadata {
         }
     }
 
-    fn bounds(&self, calibration: &Array2<f32>, code: &[u8], field: usize) -> (f32, f32) {
+    fn bounds_for(&self, calibration: &Array2<f32>, cid: usize, field: usize) -> (f32, f32) {
         if calibration.is_empty() { return (0.0, 0.0); }
-        let row = self.centroid(code);
+        let row = if self.centroids == 0 { 0 } else { cid };
         (calibration[[row, 2 * field]], calibration[[row, 2 * field + 1]])
+    }
+
+    fn bounds(&self, calibration: &Array2<f32>, code: &[u8], field: usize) -> (f32, f32) {
+        self.bounds_for(calibration, self.centroid(code), field)
+    }
+
+    /// Parse one encoded TieredQ row in place without allocating: returns
+    /// `(local_centroid_id, correction, factor, packed_levels_slice)`.
+    #[inline]
+    pub(crate) fn parse_row<'a>(
+        &self, code: &'a [u8], calibration: &Array2<f32>, manifold_offset: usize,
+    ) -> (usize, f32, f32, &'a [u8]) {
+        let prefix = usize::from(self.centroids > 0);
+        let cid = if self.centroids > 0 { code[0] as usize - manifold_offset } else { 0 };
+        let mut cur = &code[prefix..];
+        match self.format {
+            TieredFormat::Raw => {
+                let corr = if self.correct { f32::read(&mut cur) } else { 0.0 };
+                let factor = if self.rescale {
+                    let n = cur.len() - 4;
+                    let v = f32::from_le_bytes(cur[n..].try_into().unwrap());
+                    cur = &cur[..n];
+                    v
+                } else { 1.0 };
+                (cid, corr, factor, cur)
+            }
+            TieredFormat::Legacy if calibration.is_empty() => {
+                let corr = if self.correct { f32::read(&mut cur) } else { 0.0 };
+                let factor = if self.rescale {
+                    let n = cur.len() - 4;
+                    let v = f32::from_le_bytes(cur[n..].try_into().unwrap());
+                    cur = &cur[..n];
+                    v
+                } else { 1.0 };
+                (cid, corr, factor, cur)
+            }
+            TieredFormat::Legacy => {
+                let corr = if self.correct {
+                    let q = u8::read(&mut cur);
+                    let (lo, step) = self.bounds_for(calibration, cid, 0);
+                    lo + step * f32::from(q)
+                } else { 0.0 };
+                let factor = if self.rescale {
+                    let n = cur.len() - 1;
+                    let q = cur[n];
+                    cur = &cur[..n];
+                    let (lo, step) = self.bounds_for(calibration, cid, 1);
+                    (lo + step * f32::from(q)).powi(2)
+                } else { 1.0 };
+                (cid, corr, factor, cur)
+            }
+            TieredFormat::Half | TieredFormat::Compact => {
+                let corr = if self.correct {
+                    self.read_field(&mut cur, self.bounds_for(calibration, cid, 0), false)
+                } else { 0.0 };
+                let factor = if self.rescale {
+                    self.read_field(&mut cur, self.bounds_for(calibration, cid, 1), true)
+                } else { 1.0 };
+                (cid, corr, factor, cur)
+            }
+        }
     }
 
     pub(crate) fn compress(&self, code: Vec<u8>, calibration: &Array2<f32>) -> Vec<u8> {
@@ -731,6 +974,51 @@ impl TieredMetadata {
             self.write_field(&mut out, value, self.bounds(calibration, &code, 1), true);
         }
         out.extend_from_slice(&code[start..end]);
+        out
+    }
+
+    /// Encode one row directly into its wire format in a single allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_row(
+        &self, cid: usize, manifold_offset: usize, corr: f32, factor: f32,
+        levels: &[u32], widths: &[u8], calibration: &Array2<f32>,
+    ) -> Vec<u8> {
+        let payload_bytes = widths.iter().map(|&b| b as usize).sum::<usize>().div_ceil(8);
+        let mut out = Vec::with_capacity(payload_bytes + 12);
+        if self.centroids > 0 {
+            out.push(u8::try_from(cid + manifold_offset).expect("centroid index fits in a byte"));
+        }
+        match self.format {
+            TieredFormat::Raw => {
+                if self.correct { out.extend_from_slice(&corr.to_le_bytes()); }
+                bitpack_into(&mut out, levels.iter().copied().zip(widths.iter().map(|&b| b as u32)));
+                if self.rescale { out.extend_from_slice(&factor.to_le_bytes()); }
+            }
+            TieredFormat::Half | TieredFormat::Compact => {
+                if self.correct {
+                    self.write_field(&mut out, corr, self.bounds_for(calibration, cid, 0), false);
+                }
+                if self.rescale {
+                    self.write_field(&mut out, factor, self.bounds_for(calibration, cid, 1), true);
+                }
+                bitpack_into(&mut out, levels.iter().copied().zip(widths.iter().map(|&b| b as u32)));
+            }
+            TieredFormat::Legacy => {
+                if calibration.is_empty() {
+                    if self.correct { out.extend_from_slice(&corr.to_le_bytes()); }
+                    bitpack_into(&mut out, levels.iter().copied().zip(widths.iter().map(|&b| b as u32)));
+                    if self.rescale { out.extend_from_slice(&factor.to_le_bytes()); }
+                } else {
+                    let quantize = |value: f32, field: usize| {
+                        let (lo, step) = self.bounds_for(calibration, cid, field);
+                        if step > 0.0 { ((value - lo) / step).round().clamp(0.0, 255.0) as u8 } else { 0 }
+                    };
+                    if self.correct { out.push(quantize(corr, 0)); }
+                    bitpack_into(&mut out, levels.iter().copied().zip(widths.iter().map(|&b| b as u32)));
+                    if self.rescale { out.push(quantize(factor.max(0.0).sqrt(), 1)); }
+                }
+            }
+        }
         out
     }
 
@@ -764,19 +1052,75 @@ mod tests {
 
     #[test]
     fn packed_lookup_matches_unpacked_levels() {
-        let layout = MixedLayout::new(vec![1, 3, 5, 8, 2]).scalars(1);
-        let levels = array![[1, 5, 17, 220, 3], [0, 7, 31, 255, 0]];
-        let factors = array![0.75, 1.25];
+        let widths = vec![8, 8, 4, 4, 2, 2, 1, 1, 1, 1, 3, 5, 7, 6, 1, 3, 2];
+        let layout = MixedLayout::new(widths.clone()).scalars(1);
+        let levels = Array2::from_shape_fn((3, widths.len()), |(i, j)| {
+            ((i * 13 + j * 7 + 5) as u32) % (1u32 << widths[j])
+        });
+        let factors = array![0.75, 1.25, -0.5];
         let codes = layout.pack(levels.view(), &[factors.view()]);
-        let lut: Vec<f32> = (0..302).map(|i| i as f32 * 0.01).collect();
+        let lut_len: usize = widths.iter().map(|&b| 1usize << b).sum();
+        let lut: Vec<f32> = (0..lut_len).map(|i| (i as f32 * 0.013).sin()).collect();
+        let compiled = PackedLut::new(&widths, &lut);
         for (i, code) in codes.iter().enumerate() {
             let mut offset = 0;
-            let expected: f32 = levels.row(i).iter().zip([1, 3, 5, 8, 2]).map(|(&l, b)| {
+            let expected: f32 = levels.row(i).iter().zip(&widths).map(|(&l, &b)| {
                 let value = lut[offset + l as usize];
                 offset += 1 << b;
                 value
             }).sum();
-            assert_eq!(layout.score_lut(code, &lut), expected * factors[i]);
+            let payload = &code[..code.len() - 4];
+            let factor = f32::from_le_bytes(code[code.len() - 4..].try_into().unwrap());
+            assert!((compiled.score_payload(payload) * factor - expected * factors[i]).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn project_half_matches_unpack_matmul() {
+        let basis = array![[1.25f32, -0.5, 0.25], [-0.75, 2.0, 0.5], [0.5, 0.25, -1.5], [1.0, -1.0, 0.75]];
+        let model = pack_half_projection(basis.view(), &[9, 8]);
+        let (unpacked, child) = unpack_half_projection(&model);
+        assert_eq!(child, &[9, 8]);
+        let q = array![[0.5f32, -1.0, 2.0, 0.25], [-0.25, 0.75, -0.5, 1.5]];
+        let (proj, child2) = project_half_projection(&model, q.view());
+        assert_eq!(child2, &[9, 8]);
+        let want = crate::math::matmul(q.view(), unpacked.view());
+        for (a, b) in proj.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn parse_row_matches_expand_across_formats() {
+        for format in [TieredFormat::Raw, TieredFormat::Half, TieredFormat::Compact, TieredFormat::Legacy] {
+            let meta = TieredMetadata::new(4, true, true, format);
+            let make = |cid: u8, corr: f32, factor: f32| {
+                let mut code = vec![cid];
+                code.extend_from_slice(&corr.to_le_bytes());
+                code.extend_from_slice(&[11, 22, 33]);
+                code.extend_from_slice(&factor.to_le_bytes());
+                code
+            };
+            let samples = vec![make(1, -0.5, 0.64), make(1, 0.75, 2.25), make(2, 0.1, 1.0)];
+            let cal = if matches!(format, TieredFormat::Compact | TieredFormat::Legacy) {
+                meta.calibrate(&samples)
+            } else {
+                Array2::zeros((0, 0))
+            };
+            for row in [make(1, 0.25, 1.44), make(1, -2.5, 9.0)] {
+                let mut wire = meta.compress(row, &cal);
+                shift_centroid(&mut wire, 64);
+                let (cid, corr, factor, payload) = meta.parse_row(&wire, &cal, 64);
+                let mut unshifted = wire.clone();
+                shift_centroid(&mut unshifted, -64);
+                let expanded = meta.expand(unshifted, &cal);
+                assert_eq!(cid, expanded[0] as usize);
+                let want_corr = f32::from_le_bytes(expanded[1..5].try_into().unwrap());
+                let want_factor = f32::from_le_bytes(expanded[expanded.len() - 4..].try_into().unwrap());
+                assert_eq!(corr, want_corr);
+                assert_eq!(factor, want_factor);
+                assert_eq!(payload, &expanded[5..expanded.len() - 4]);
+            }
         }
     }
 

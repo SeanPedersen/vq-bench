@@ -50,6 +50,15 @@ impl Kmeans {
         CodeLayout::new().bits(1, self.index_bits())
     }
 
+    /// `<query, centroid_c>` and `|centroid_c|^2` streamed directly off the model bytes.
+    pub(crate) fn centroid_dots_and_norms(model: &[u8], query: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let mut cur = model;
+        let _dim = <usize as coding::ModelField>::read(&mut cur);
+        let out = coding::matrix_dots_and_norms(&mut cur, query);
+        debug_assert!(cur.is_empty());
+        out
+    }
+
     /// `|centroid|^2` of each code's centroid, gathered from the k norms.
     pub(crate) fn sq_norms(&self, model: &[u8], codes: &[&[u8]]) -> Array1<f32> {
         let centroids = Self::centroids(model);
@@ -116,6 +125,18 @@ impl Primitive for Kmeans {
     ) -> Array2<f32> {
         // ADC: score the k distinct centroids once, then gather by each code's index --
         // O(n_q*k*d + n_q*n_c) instead of re-expanding every candidate (O(n_q*n_c*d)).
+        if queries.nrows() == 1 {
+            let q = queries.row(0);
+            let q_slice = q.as_standard_layout();
+            let (dots, _) = Self::centroid_dots_and_norms(model, q_slice.as_slice().unwrap());
+            let mut out = Array2::from_shape_fn((1, codes.len()), |(_, cand)| {
+                dots[codes[cand][0] as usize]
+            });
+            if let Some(child) = child_scores {
+                out += &child;
+            }
+            return out;
+        }
         let centroids = Self::centroids(model);
         let table = math::matmul(queries, centroids.t()); // (n_q x k): <q, centroid_j>
         let (idx, []) = self.layout().unpack::<0>(codes); // (n_c x 1) centroid indices

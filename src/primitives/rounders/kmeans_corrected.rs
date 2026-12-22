@@ -50,7 +50,7 @@ impl KmeansCorrected {
     }
 
     /// The k-means model and the child's model.
-    fn models(model: &[u8]) -> (&[u8], &[u8]) {
+    pub(crate) fn models(model: &[u8]) -> (&[u8], &[u8]) {
         let mut cur = model;
         let len = take_len(&mut cur);
         (take(&mut cur, len), cur)
@@ -145,9 +145,21 @@ impl Primitive for KmeansCorrected {
     ) -> Array2<f32> {
         let (kmeans_model, child_model) = Self::models(model);
         let parts = self.parts(kmeans_model, codes);
-        let mut out = self.kmeans.score(kmeans_model, queries, &parts.kmeans, None); // <q, c>
-        let gain = weights(&parts.correction, &self.kmeans.sq_norms(kmeans_model, &parts.kmeans));
-        math::scale_cols(&mut out, gain.mapv(|w| 1.0 + w).view());
+        let mut out = if queries.nrows() == 1 {
+            let q = queries.row(0);
+            let q_slice = q.as_standard_layout();
+            let (dots, norms) = Kmeans::centroid_dots_and_norms(kmeans_model, q_slice.as_slice().unwrap());
+            Array2::from_shape_fn((1, codes.len()), |(_, i)| {
+                let c = parts.kmeans[i][0] as usize;
+                let w = if norms[c] > 0.0 { parts.correction[i] / norms[c] } else { 0.0 };
+                dots[c] * (1.0 + w)
+            })
+        } else {
+            let mut out = self.kmeans.score(kmeans_model, queries, &parts.kmeans, None); // <q, c>
+            let gain = weights(&parts.correction, &self.kmeans.sq_norms(kmeans_model, &parts.kmeans));
+            math::scale_cols(&mut out, gain.mapv(|w| 1.0 + w).view());
+            out
+        };
         out += &self.child.score(child_model, queries, &parts.child, None);
         if let Some(child) = child_scores {
             out += &child;
