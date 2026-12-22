@@ -45,6 +45,7 @@ pub enum AllocRule {
 
 /// Per-coordinate scalar rounder: `bits` average bits per input dim, spent as integer
 /// widths in `0..=max_bits` per coordinate, each coded coordinate with its own codebook.
+#[derive(Clone)]
 pub struct CastAlloc {
     bits: f32,
     max_bits: u8,
@@ -142,21 +143,63 @@ fn gain(p: usize) -> f64 {
     2f64.powf(GAIN_OCTAVES * (2.0 * p as f64 / (GAIN_POINTS - 1) as f64 - 1.0))
 }
 
+/// A small lookup table locates the nearest normal level; adjacent-level checks retain
+/// exact rounding, including at the bucket boundaries (TieredQ's scale-grid lookup).
+struct GainBook {
+    values: Vec<f32>,
+    lookup: Vec<u8>,
+    lo: f32,
+    hi: f32,
+    index_scale: f32,
+}
+
+impl GainBook {
+    const LOOKUP_SIZE: usize = 2048;
+
+    fn new(values: Vec<f32>) -> Self {
+        let lo = values[0];
+        let hi = values[values.len() - 1];
+        let index_scale = if hi > lo { (Self::LOOKUP_SIZE - 1) as f32 / (hi - lo) } else { 0.0 };
+        let lookup = (0..Self::LOOKUP_SIZE).map(|i| {
+            let z = lo + (hi - lo) * i as f32 / (Self::LOOKUP_SIZE - 1) as f32;
+            codebooks::nearest(&values, z) as u8
+        }).collect();
+        Self { values, lookup, lo, hi, index_scale }
+    }
+
+    fn nearest(&self, z: f32) -> usize {
+        let last = self.values.len() - 1;
+        if last == 1 { return usize::from(z > 0.0); } // symmetric one-bit normal book
+        if z <= self.lo { return 0; }
+        if z >= self.hi { return last; }
+        let index = ((z - self.lo) * self.index_scale) as usize;
+        let mut level = self.lookup[index.min(Self::LOOKUP_SIZE - 1)] as usize;
+        // Unlike the approximate grid table, these checks preserve nearest-level rounding.
+        while level > 0 && (z - self.values[level - 1]).abs() <= (z - self.values[level]).abs() {
+            level -= 1;
+        }
+        while level < last && (z - self.values[level + 1]).abs() < (z - self.values[level]).abs() {
+            level += 1;
+        }
+        level
+    }
+}
+
 /// Round `z * scale` with each coordinate's N(0,1) book into `levels`; return
 /// `(<x, codeword>, |codeword|^2)` for the codeword `sigma * book[level]`.
 fn round_scaled(
     x: &[f32],
     z: &[f64],
     sigma: &[f32],
-    books: &[&[f32]],
+    books: &[&GainBook],
     scale: f64,
     levels: &mut [u32],
 ) -> (f64, f64) {
     let (mut dot, mut norm) = (0.0, 0.0);
     for j in 0..x.len() {
-        let l = codebooks::nearest(books[j], (z[j] * scale) as f32);
+        let l = books[j].nearest((z[j] * scale) as f32);
         levels[j] = l as u32;
-        let c = books[j][l] as f64 * sigma[j] as f64;
+        let c = books[j].values[l] as f64 * sigma[j] as f64;
         dot += x[j] as f64 * c;
         norm += c * c;
     }
@@ -166,25 +209,27 @@ fn round_scaled(
 /// TieredQ's per-vector gain search over one vector's coded coordinates `x`: write the
 /// levels whose codeword has the smallest angle to `x` and return its factor
 /// `|x|^2 / <x, codeword>`.
-fn gain_search(x: &[f32], sigma: &[f32], books: &[&[f32]], levels: &mut [u32]) -> f32 {
+fn gain_search(
+    x: &[f32], sigma: &[f32], books: &[&GainBook], gains: &[f64; GAIN_POINTS],
+    levels: &mut [u32],
+) -> f32 {
     let z: Vec<f64> = x.iter().zip(sigma)
         .map(|(&v, &s)| if s > 0.0 { v as f64 / s as f64 } else { 0.0 })
         .collect();
     let rms = (z.iter().map(|v| v * v).sum::<f64>() / z.len() as f64).sqrt() + f64::MIN_POSITIVE;
     let mut best = (f64::NEG_INFINITY, 0usize); // (cos^2 * |x|^2, grid point)
     let mut consider = |p: usize, best: &mut (f64, usize)| {
-        let (dot, norm) = round_scaled(x, &z, sigma, books, gain(p) / rms, levels);
+        let (dot, norm) = round_scaled(x, &z, sigma, books, gains[p] / rms, levels);
         let energy = dot * dot / norm.max(f64::MIN_POSITIVE);
         if energy > best.0 || (energy == best.0 && p < best.1) {
             *best = (energy, p);
         }
     };
-    let mut coarse: Vec<usize> = (0..GAIN_POINTS).step_by(COARSE_STRIDE).collect();
-    if coarse.last() != Some(&(GAIN_POINTS - 1)) {
-        coarse.push(GAIN_POINTS - 1);
-    }
-    for p in coarse {
+    for p in (0..GAIN_POINTS).step_by(COARSE_STRIDE) {
         consider(p, &mut best);
+    }
+    if !(GAIN_POINTS - 1).is_multiple_of(COARSE_STRIDE) {
+        consider(GAIN_POINTS - 1, &mut best);
     }
     let center = best.1;
     for offset in 1..=FINE_RADIUS {
@@ -195,7 +240,7 @@ fn gain_search(x: &[f32], sigma: &[f32], books: &[&[f32]], levels: &mut [u32]) -
             consider(center + offset, &mut best);
         }
     }
-    let (dot, _) = round_scaled(x, &z, sigma, books, gain(best.1) / rms, levels);
+    let (dot, _) = round_scaled(x, &z, sigma, books, gains[best.1] / rms, levels);
     let square: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
     if dot.abs() > MIN_DOT {
         (square / dot) as f32
@@ -272,6 +317,60 @@ impl CastAlloc {
         }
     }
 
+    pub(crate) fn without_rotation(&self) -> Self {
+        Self { rotation_seed: None, ..self.clone() }
+    }
+
+    fn allocate_moments(&self, moments: &[f32]) -> Vec<u8> {
+        let weights: Vec<f32> = moments.iter().map(|&s2| s2.max(0.0).powf(self.power)).collect();
+        allocate(&weights, (self.bits * moments.len() as f32).round() as usize,
+            self.max_bits, self.rule)
+    }
+
+    fn rotations(&self, widths: &[u8]) -> Vec<Array2<f32>> {
+        match self.rotation_seed {
+            None => Vec::new(),
+            Some(seed) => groups(widths).iter().map(|(w, cols)| {
+                math::random_orthogonal(&mut math::seed(seed.wrapping_add(*w as u64)), cols.len())
+            }).collect(),
+        }
+    }
+
+    fn fit_table(&self, vectors: ArrayView2<f32>, widths: &[u8]) -> Array1<f32> {
+        let variances = second_moments(vectors);
+        let mut table = Vec::new();
+        for (j, &b) in widths.iter().enumerate().filter(|(_, &b)| b > 0) {
+            match self.codebook {
+                AllocCodebook::Kmeans => {
+                    let col: Vec<f32> = vectors.column(j).iter().copied().collect();
+                    table.extend(math::lloyd_1d(&col, 1usize << b, ITERS));
+                }
+                AllocCodebook::Normal => table.push(variances[j].sqrt()),
+            }
+        }
+        Array1::from(table)
+    }
+
+    /// Allocate on the PCA spectrum, retain coded axes and fuse their within-tier rotations.
+    /// Fit the scalar levels using the actual rounded projection, as used in serving.
+    pub(crate) fn fit_fused_pca(&self, vectors: ArrayView2<f32>) -> Vec<u8> {
+        let (eigenvalues, axes) = math::symmetric_eigen(math::second_moment(vectors).view());
+        let widths = self.allocate_moments(eigenvalues.as_slice().unwrap());
+        let kept: Vec<usize> = (0..widths.len()).filter(|&j| widths[j] > 0).collect();
+        let widths: Vec<u8> = kept.iter().map(|&j| widths[j]).collect();
+        let mut basis = axes.select(Axis(1), &kept);
+        rotate_groups(&self.rotations(&widths), &widths, &mut basis, false);
+        coding::round_half_projection(&mut basis);
+        let projected = if kept.is_empty() {
+            Array2::zeros((vectors.nrows(), 0))
+        } else {
+            math::matmul(vectors, basis.view())
+        };
+        let table = self.fit_table(projected.view(), &widths);
+        let child = coding::pack_model((widths.len(), widths, table));
+        coding::pack_half_projection(basis.view(), &child)
+    }
+
     /// The fitted model: rotations follow the level table only when `rotate` is on.
     fn fitted(&self, model: &[u8]) -> Fitted {
         let (dim, widths, table, rotations) = match self.rotation_seed {
@@ -343,19 +442,20 @@ impl CastAlloc {
     fn encode_rescaled(&self, fitted: &Fitted, x: &Array2<f32>) -> (Array2<u32>, Array1<f32>) {
         let coded = fitted.coded();
         let sigma = fitted.table.to_vec(); // one sigma per coded coordinate
-        let tables: Vec<Vec<f32>> = (0..=self.max_bits)
-            .map(|b| codebooks::lloyd_max_normal(1usize << b))
+        let tables: Vec<GainBook> = (0..=self.max_bits)
+            .map(|b| GainBook::new(codebooks::lloyd_max_normal(1usize << b)))
             .collect();
-        let books: Vec<&[f32]> = coded
+        let books: Vec<&GainBook> = coded
             .iter()
-            .map(|&j| tables[fitted.widths[j] as usize].as_slice())
+            .map(|&j| &tables[fitted.widths[j] as usize])
             .collect();
+        let gains = std::array::from_fn(gain);
         let mut levels = Array2::<u32>::zeros((x.nrows(), coded.len()));
         let mut factors = Array1::zeros(x.nrows());
         for (i, row) in x.rows().into_iter().enumerate() {
             let values: Vec<f32> = coded.iter().map(|&j| row[j]).collect();
             let out = levels.row_mut(i).into_slice().expect("row-major levels");
-            factors[i] = gain_search(&values, &sigma, &books, out);
+            factors[i] = gain_search(&values, &sigma, &books, &gains, out);
         }
         (levels, factors)
     }
@@ -387,40 +487,12 @@ impl Primitive for CastAlloc {
 
     fn fit(&self, vectors: ArrayView2<f32>, _queries: Option<ArrayView2<f32>>) -> Vec<u8> {
         let d = vectors.ncols();
-        let weights: Vec<f32> = second_moments(vectors)
-            .iter()
-            .map(|&s2| s2.powf(self.power))
-            .collect();
-        let widths = allocate(
-            &weights,
-            (self.bits * d as f32).round() as usize,
-            self.max_bits,
-            self.rule,
-        );
-        let rotations: Vec<Array2<f32>> = match self.rotation_seed {
-            None => Vec::new(),
-            Some(seed) => groups(&widths)
-                .iter()
-                .map(|(w, cols)| {
-                    math::random_orthogonal(&mut math::seed(seed.wrapping_add(*w as u64)), cols.len())
-                })
-                .collect(),
-        };
+        let widths = self.allocate_moments(&second_moments(vectors));
+        let rotations = self.rotations(&widths);
         // Rotation spreads each group's variance, so the codebooks fit the turned coordinates.
         let mut x = vectors.to_owned();
         rotate_groups(&rotations, &widths, &mut x, false);
-        let variances = second_moments(x.view());
-        let mut table = Vec::new();
-        for (j, &b) in widths.iter().enumerate().filter(|(_, &b)| b > 0) {
-            match self.codebook {
-                AllocCodebook::Kmeans => {
-                    let col: Vec<f32> = x.column(j).iter().copied().collect();
-                    table.extend(math::lloyd_1d(&col, 1usize << b, ITERS));
-                }
-                AllocCodebook::Normal => table.push(variances[j].sqrt()),
-            }
-        }
-        let table = Array1::from(table);
+        let table = self.fit_table(x.view(), &widths);
         match self.rotation_seed {
             Some(_) => coding::pack_model((d, widths, table, rotations)),
             None => coding::pack_model((d, widths, table)),
@@ -475,16 +547,25 @@ impl Primitive for CastAlloc {
         let fitted = self.fitted(model);
         let cbs = self.codebooks(&fitted.widths, &fitted.table);
         let coded = fitted.coded();
-        let offsets: Vec<usize> = coded
-            .iter()
-            .scan(0, |at, &j| {
-                let here = *at;
-                *at += cbs[j].len();
-                Some(here)
-            })
-            .collect();
-        let (levels, factors) = self.unpack(&fitted.widths, codes); // (n_c x coded)
         let queries = fitted.rotated(queries); // <q, y R^T> = <q R, y>
+        if queries.nrows() == 1 {
+            let q = queries.row(0);
+            let lut: Vec<f32> = coded.iter().flat_map(|&j| {
+                cbs[j].iter().map(move |&c| q[j] * c)
+            }).collect();
+            let layout = self.layout(&fitted.widths);
+            let mut out = Array2::from_shape_fn((1, codes.len()), |(_, i)| {
+                layout.score_lut(codes[i], &lut)
+            });
+            if let Some(child) = child_scores { out += &child; }
+            return out;
+        }
+        let offsets: Vec<usize> = coded.iter().scan(0, |at, &j| {
+            let here = *at;
+            *at += cbs[j].len();
+            Some(here)
+        }).collect();
+        let (levels, factors) = self.unpack(&fitted.widths, codes); // (n_c x coded)
         let mut lut = Vec::with_capacity(coded.iter().map(|&j| cbs[j].len()).sum());
         let mut out = Array2::zeros((queries.nrows(), codes.len()));
         for (qi, q) in queries.rows().into_iter().enumerate() {
@@ -716,6 +797,17 @@ mod tests {
         for (x, c) in v.rows().into_iter().zip(recon.rows()) {
             let (self_dot, cross) = (x.dot(&x), x.dot(&c));
             assert!((self_dot - cross).abs() < 1e-3 * self_dot.max(1.0), "{self_dot} vs {cross}");
+        }
+    }
+
+    #[test]
+    fn gain_lookup_matches_exact_rounding() {
+        for bits in 1..=8 {
+            let book = GainBook::new(codebooks::lloyd_max_normal(1 << bits));
+            for i in -10000..=10000 {
+                let z = i as f32 * 0.0007;
+                assert_eq!(book.nearest(z), codebooks::nearest(&book.values, z));
+            }
         }
     }
 

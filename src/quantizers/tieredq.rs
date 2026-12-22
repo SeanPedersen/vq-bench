@@ -3,20 +3,22 @@
 //! residual's error along its centroid, a random rotation inside each bit-width group, and a
 //! per-vector gain search with a stored factor. Every switch on is the native codec's
 //! inner-product model. `manifolds` selects local PCA models (0 = automatic, 1 = global),
-//! with `expected_rows` for model-size amortization (0 = fit rows). `compact` defaults to
-//! true: fit calibrates one byte each for correction and gain, clipping to the fitted ranges.
+//! with `expected_rows` for model-size amortization (0 = fit rows). Metadata defaults to
+//! FP16; `compact=true` calibrates byte fields with full-precision escapes for outliers.
+//! `fused` stores a truncated binary16 PCA and width-group projection (default true).
 //! Without a `power`, `fit` picks the codec's default from the spread of the rows' norms.
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use ndarray::{Array2, ArrayView2, Axis};
 use rayon::prelude::*;
 
-use super::catalog::{get, get_or};
+use super::catalog::{get, get_or, FromParam};
 use super::tc::Tc;
-use crate::coding::{self, CodeLayout, TieredLocalModel, TieredMetadata};
+use crate::coding::{self, CodeLayout, TieredFormat, TieredLocalModel, TieredMetadata};
 use crate::math;
 use crate::{
-    AllocCodebook, AllocRule, Kmeans, KmeansCorrected, Params, Pipeline, Primitive, Quantizer,
+    AllocCodebook, AllocRule, Center, Kmeans, KmeansCorrected, Params, PcaCastAlloc, Pipeline,
+    Primitive, Quantizer,
 };
 
 /// The `tieredq` family. `power` defaults to TieredQ's weighting for the rate and the rows' norms.
@@ -27,7 +29,8 @@ pub struct TieredQ {
     automatic_power: bool,
     manifolds: usize,
     expected_rows: usize,
-    compact: bool,
+    format: TieredFormat,
+    fused: bool,
 }
 
 /// What `fit` needs to rebuild the pipeline at the power the rows call for.
@@ -108,6 +111,12 @@ impl TieredQ {
     /// `[Kmeans(centroids) ->] Center -> PcaRotate -> CastAlloc(bits, normal, normal)` with
     /// `ideas` switched on, over input dim `dim`.
     pub fn pipeline(bits: f32, max_bits: u8, ideas: Ideas, seed: u64, dim: usize) -> Result<Pipeline> {
+        Self::build_pipeline(bits, max_bits, ideas, seed, dim, false)
+    }
+
+    fn build_pipeline(
+        bits: f32, max_bits: u8, ideas: Ideas, seed: u64, dim: usize, fused: bool,
+    ) -> Result<Pipeline> {
         ensure!(
             ideas.centroids == 0 || (2..=MAX_CENTROIDS).contains(&ideas.centroids),
             "centroids must be 0 or in 2..={MAX_CENTROIDS}, got {}",
@@ -121,11 +130,15 @@ impl TieredQ {
         if ideas.rescale {
             cast = cast.with_rescale();
         }
-        let residual = Tc::pipeline(cast, dim)?;
+        let residual = if fused {
+            Pipeline::new(dim, vec![Box::new(Center), Box::new(PcaCastAlloc::new(cast))])?
+        } else {
+            Tc::pipeline(cast, dim)?
+        };
         if ideas.centroids == 0 {
             return Ok(residual);
         }
-        let kmeans = Kmeans::new(ideas.centroids, seed);
+        let kmeans = Kmeans::new(ideas.centroids, seed).with_blocked_training();
         let stages: Vec<Box<dyn Primitive>> = if ideas.correct {
             vec![Box::new(KmeansCorrected::new(kmeans, residual))]
         } else {
@@ -134,10 +147,10 @@ impl TieredQ {
         Pipeline::new(dim, stages)
     }
 
-    fn local_pipeline(&self, centroids: usize, m: usize, power: f32) -> Pipeline {
+    fn local_pipeline(&self, centroids: usize, m: usize, power: f32, fused: bool) -> Pipeline {
         let r = self.refit;
         let ideas = Ideas { centroids, power, ..r.ideas };
-        Self::pipeline(r.bits, r.max_bits, ideas, r.seed ^ m as u64, r.dim)
+        Self::build_pipeline(r.bits, r.max_bits, ideas, r.seed ^ m as u64, r.dim, fused)
             .expect("checked at build")
     }
 
@@ -158,18 +171,22 @@ impl TieredQ {
             return 1;
         }
         let d = v.ncols();
-        // Account for the actual FP32 PCA and group rotations in the Rust model.
+        // Estimate the retained basis, or both matrices on the reference path.
         let matrices = 1 + usize::from(self.refit.ideas.rotate);
-        let model_bytes = (4 * matrices) as f64 * d as f64 * d as f64;
+        let model_bytes = if self.fused {
+            2.0 * d as f64 * (d as f64).min((self.refit.bits * d as f32).ceil() as f64)
+        } else {
+            (4 * matrices) as f64 * d as f64 * d as f64
+        };
         let Some(m) = [8, 4, 2].into_iter().find(|&m| {
             v.nrows() >= m * 1024 && (m - 1) as f64 * model_bytes <= 2.5 * n as f64
         }) else {
             return 1;
         };
         let sub = sample(v, 2048, self.refit.seed ^ 0x9e3779b97f4a7c15);
-        let fine = math::lloyd_kmeans(sub.view(), 32, 10, self.refit.seed);
+        let fine = math::lloyd_kmeans_blocked(sub.view(), 32, 10, self.refit.seed);
         let labels = math::nearest_centroid(sub.view(), fine.view());
-        let coarse = math::lloyd_kmeans(fine.view(), m, 15, self.refit.seed);
+        let coarse = math::lloyd_kmeans_blocked(fine.view(), m, 15, self.refit.seed);
         let routes = math::nearest_centroid(fine.view(), coarse.view());
         let groups = members(labels.iter().map(|&c| routes[c as usize]), m);
         let labels: Vec<usize> = labels.iter().map(|&c| c as usize).collect();
@@ -192,18 +209,18 @@ impl TieredQ {
     fn fit_local(
         &self, v: ArrayView2<f32>, q: Option<ArrayView2<f32>>, k: usize, m: usize,
     ) -> TieredLocalModel<Vec<u8>> {
-        let pipe = self.local_pipeline(k, m, self.power(v));
+        let pipe = self.local_pipeline(k, m, self.power(v), self.fused);
         let model = pipe.fit(v, q);
-        let calibration = if self.compact && (self.refit.ideas.correct || self.refit.ideas.rescale) {
-            self.metadata(k).calibrate(&pipe.encode(&model, v))
+        let calibration = if self.format == TieredFormat::Compact && (self.refit.ideas.correct || self.refit.ideas.rescale) {
+            self.metadata(k, self.format).calibrate(&pipe.encode(&model, v))
         } else {
             Array2::zeros((0, 0))
         };
         (k, model, calibration)
     }
 
-    fn metadata(&self, k: usize) -> TieredMetadata {
-        TieredMetadata::new(k, self.refit.ideas.correct, self.refit.ideas.rescale)
+    fn metadata(&self, k: usize, format: TieredFormat) -> TieredMetadata {
+        TieredMetadata::new(k, self.refit.ideas.correct, self.refit.ideas.rescale, format)
     }
 
     fn route_codes(&self, locals: &[TieredLocalModel<&[u8]>], codes: &[&[u8]]) -> Vec<Vec<usize>> {
@@ -216,10 +233,10 @@ impl TieredQ {
 
     fn local_codes(
         &self, local: &TieredLocalModel<&[u8]>, m: usize, n: usize,
-        codes: &[&[u8]], ids: &[usize],
+        codes: &[&[u8]], ids: &[usize], format: TieredFormat,
     ) -> Vec<Vec<u8>> {
         let (k, _, calibration) = local;
-        let metadata = self.metadata(*k);
+        let metadata = self.metadata(*k, format);
         ids.iter().map(|&i| {
             let mut code = codes[i].to_vec();
             if n > 1 {
@@ -238,6 +255,17 @@ impl TieredQ {
     }
 }
 
+impl FromParam for TieredFormat {
+    fn from_value(v: &serde_json::Value) -> Result<Self> {
+        match v.as_str() {
+            Some("f32") => Ok(Self::Raw),
+            Some("f16") => Ok(Self::Half),
+            Some("compact") => Ok(Self::Compact),
+            _ => bail!("metadata must be f32, f16 or compact"),
+        }
+    }
+}
+
 impl Quantizer for TieredQ {
     fn name() -> &'static str {
         "tieredq"
@@ -249,11 +277,11 @@ impl Quantizer for TieredQ {
 
     fn params() -> &'static [&'static str] {
         &["bits", "max_bits", "power", "centroids", "correct", "rotate", "rescale",
-            "manifolds", "expected_rows", "compact"]
+            "manifolds", "expected_rows", "compact", "metadata", "fused"]
     }
 
     fn describe() -> &'static str {
-        "local KmeansCorrected(Kmeans, Center -> PcaRotate -> CastAlloc(bits; normal, power, rotate, rescale)), compact metadata"
+        "local KmeansCorrected(Kmeans, Center -> PcaCastAlloc(bits; normal, power, rotate, rescale)), byte or half metadata"
     }
 
     fn build(p: &Params, seed: u64, dim: usize) -> Result<Self> {
@@ -271,13 +299,21 @@ impl Quantizer for TieredQ {
         let manifolds = get_or(p, "manifolds", 0usize)?;
         ensure!(manifolds <= 16, "manifolds must be in 0..=16");
         ensure!(manifolds <= 1 || ideas.centroids > 0, "local manifolds need centroids");
+        ensure!(!(p.contains_key("compact") && p.contains_key("metadata")),
+            "choose compact or metadata, not both");
+        let format = if p.contains_key("compact") {
+            if get(p, "compact")? { TieredFormat::Compact } else { TieredFormat::Raw }
+        } else {
+            get_or(p, "metadata", TieredFormat::Half)?
+        };
         Ok(Self {
             serving,
             refit: Refit { bits, max_bits, ideas, seed, dim },
             automatic_power: given.is_none(),
             manifolds,
             expected_rows: get_or(p, "expected_rows", 0)?,
-            compact: get_or(p, "compact", true)?,
+            format,
+            fused: get_or(p, "fused", true)?,
         })
     }
 
@@ -286,7 +322,7 @@ impl Quantizer for TieredQ {
         let m = self.choose_manifolds(vectors).min(vectors.nrows() / 4);
         if m > 1 {
             let sub = sample(vectors, 32768, self.refit.seed);
-            let coarse = math::lloyd_kmeans(sub.view(), m, 20, self.refit.seed);
+            let coarse = math::lloyd_kmeans_blocked(sub.view(), m, 20, self.refit.seed);
             let groups = members(math::nearest_centroid(vectors, coarse.view()), m);
             let active: Vec<usize> = (0..m).filter(|&i| groups[i].len() >= 4).collect();
             if active.len() > 1 {
@@ -297,14 +333,14 @@ impl Quantizer for TieredQ {
                         let k = k.min(256 / active.len()).min(ids.len() / 2).max(2);
                         self.fit_local(vectors.select(Axis(0), ids).view(), queries, k, i)
                     }).collect();
-                return coding::pack_tiered_model(coarse, locals);
+                return coding::pack_tiered_model(self.format, self.fused, coarse, locals);
             }
         }
-        if self.compact {
+        if self.format != TieredFormat::Raw || self.fused {
             let local = self.fit_local(vectors, queries, k, 0);
-            coding::pack_tiered_model(Array2::zeros((0, 0)), vec![local])
+            coding::pack_tiered_model(self.format, self.fused, Array2::zeros((0, 0)), vec![local])
         } else {
-            self.local_pipeline(k, 0, self.power(vectors)).fit(vectors, queries)
+            self.local_pipeline(k, 0, self.power(vectors), false).fit(vectors, queries)
         }
     }
 
@@ -312,7 +348,7 @@ impl Quantizer for TieredQ {
         if !coding::is_tiered_model(model) {
             return self.serving.encode(model, vectors);
         }
-        let (coarse, locals) = coding::unpack_tiered_model(model);
+        let (format, fused, coarse, locals) = coding::unpack_tiered_model(model);
         let groups = if locals.len() == 1 {
             vec![(0..vectors.nrows()).collect()]
         } else {
@@ -323,9 +359,9 @@ impl Quantizer for TieredQ {
             if ids.is_empty() {
                 continue;
             }
-            let pipe = self.local_pipeline(*k, m, self.refit.ideas.power);
+            let pipe = self.local_pipeline(*k, m, self.refit.ideas.power, fused);
             let codes = pipe.encode(model, vectors.select(Axis(0), ids).view());
-            let metadata = self.metadata(*k);
+            let metadata = self.metadata(*k, format);
             for (&i, code) in ids.iter().zip(codes) {
                 let mut code = metadata.compress(code, calibration);
                 if locals.len() > 1 {
@@ -341,15 +377,15 @@ impl Quantizer for TieredQ {
         if !coding::is_tiered_model(model) {
             return self.serving.reconstruct(model, codes, None);
         }
-        let (_, locals) = coding::unpack_tiered_model(model);
+        let (format, fused, _, locals) = coding::unpack_tiered_model(model);
         let groups = self.route_codes(&locals, codes);
         let mut out = Array2::zeros((codes.len(), self.refit.dim));
         for (m, (ids, local)) in groups.iter().zip(&locals).enumerate() {
             if ids.is_empty() {
                 continue;
             }
-            let pipe = self.local_pipeline(local.0, m, self.refit.ideas.power);
-            let codes = self.local_codes(local, m, locals.len(), codes, ids);
+            let pipe = self.local_pipeline(local.0, m, self.refit.ideas.power, fused);
+            let codes = self.local_codes(local, m, locals.len(), codes, ids, format);
             let refs: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
             let recon = pipe.reconstruct(local.1, &refs, None);
             for (&i, row) in ids.iter().zip(recon.rows()) {
@@ -363,15 +399,15 @@ impl Quantizer for TieredQ {
         if !coding::is_tiered_model(model) {
             return self.serving.score(model, queries, codes, None);
         }
-        let (_, locals) = coding::unpack_tiered_model(model);
+        let (format, fused, _, locals) = coding::unpack_tiered_model(model);
         let groups = self.route_codes(&locals, codes);
         let mut out = Array2::zeros((queries.nrows(), codes.len()));
         for (m, (ids, local)) in groups.iter().zip(&locals).enumerate() {
             if ids.is_empty() {
                 continue;
             }
-            let pipe = self.local_pipeline(local.0, m, self.refit.ideas.power);
-            let codes = self.local_codes(local, m, locals.len(), codes, ids);
+            let pipe = self.local_pipeline(local.0, m, self.refit.ideas.power, fused);
+            let codes = self.local_codes(local, m, locals.len(), codes, ids, format);
             let refs: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
             let scores = pipe.score(local.1, queries, &refs, None);
             for (&i, col) in ids.iter().zip(scores.columns()) {
@@ -383,7 +419,7 @@ impl Quantizer for TieredQ {
 
     fn fit_note(&self, model: &[u8]) -> Option<String> {
         let n = if coding::is_tiered_model(model) {
-            let (_, locals) = coding::unpack_tiered_model(model);
+            let (_, _, _, locals) = coding::unpack_tiered_model(model);
             locals.len()
         } else {
             1
@@ -505,7 +541,7 @@ mod tests {
         let v = blobs(400, 4);
         let codec = tieredq(&[("bits", json!(2)), ("centroids", json!(8))], 12).unwrap();
         let model = codec.fit(v.view(), None);
-        assert_eq!(codec.encode(&model, v.view())[0].len(), 1 + 1 + 24 / 8 + 1);
+        assert_eq!(codec.encode(&model, v.view())[0].len(), 1 + 2 + 24 / 8 + 2);
     }
 
     #[test]
@@ -522,7 +558,7 @@ mod tests {
                 codec.encode(&model, v.slice(ndarray::s![i..(i + 37).min(v.nrows()), ..]))
             }).collect();
             assert_eq!(codes, split);
-            assert!(codes.iter().all(|c| c.len() == if compact { 6 } else { 12 }));
+            assert!(codes.iter().all(|c| if compact { [6, 10, 14].contains(&c.len()) } else { c.len() == 12 }));
             let r = refs(&codes);
             let recon = codec.reconstruct(&model, &r);
             assert_close(&codec.score(&model, q.view(), &r), &q.dot(&recon.t()), 1e-3);
@@ -570,7 +606,7 @@ mod tests {
     fn legacy_pipeline_models_still_serve() {
         let v = blobs(400, 18);
         let codec = tieredq(&[("bits", json!(2)), ("centroids", json!(8)),
-            ("compact", json!(false)), ("manifolds", json!(1))], 12).unwrap();
+            ("compact", json!(false)), ("manifolds", json!(1)), ("fused", json!(false))], 12).unwrap();
         let model = codec.fit(v.view(), None);
         let codes = codec.encode(&model, v.view());
         let upgraded = tieredq(&[("bits", json!(2)), ("centroids", json!(8))], 12).unwrap();

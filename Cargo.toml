@@ -11,6 +11,7 @@ path = "src/bin/vqb/main.rs"
 
 [dependencies]
 faer = "0.24.1"
+half = "2.7"
 ndarray = "0.16"
 rayon = "1"
 rand = "0.10.1"

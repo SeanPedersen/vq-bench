@@ -20,6 +20,7 @@
 //! fields)? what does each vector carry (bits? scalars?) -- and the byte handling
 //! writes itself.
 
+use half::slice::HalfFloatSliceExt;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 // --- length-prefix framing (pipeline code layout) --------------------------
@@ -319,6 +320,30 @@ impl MixedLayout {
         codes
     }
 
+    /// Score one packed row directly against concatenated per-coordinate lookup tables.
+    /// A trailing scalar, when present, multiplies the lookup sum.
+    pub(crate) fn score_lut(&self, code: &[u8], lut: &[f32]) -> f32 {
+        debug_assert!(self.scalars <= 1);
+        let (mut acc, mut available, mut at) = (0u32, 0u8, 0usize);
+        let (mut score, mut offset) = (0.0, 0usize);
+        for &bits in &self.widths {
+            if available < bits {
+                acc |= u32::from(code[at]) << available;
+                at += 1;
+                available += 8;
+            }
+            let count = 1usize << bits;
+            score += lut[offset + (acc as usize & (count - 1))];
+            acc >>= bits;
+            available -= bits;
+            offset += count;
+        }
+        if self.scalars == 1 {
+            score *= f32::from_le_bytes(code[code.len() - 4..].try_into().unwrap());
+        }
+        score
+    }
+
     /// Split codes back into the `(n x widths.len())` level matrix and the `K` scalar
     /// columns.
     pub(crate) fn unpack<const K: usize>(&self, codes: &[&[u8]]) -> (Array2<u32>, [Array1<f32>; K]) {
@@ -423,20 +448,72 @@ fn unpack_bits_into(bytes: &[u8], widths: impl Iterator<Item = u32>, out: &mut V
     }
 }
 
+/// Round a learned projection to its stored binary16 representation before fitting levels.
+pub(crate) fn round_half_projection(basis: &mut Array2<f32>) {
+    basis.mapv_inplace(|v| half::f16::from_f32(v).to_f32());
+}
+
+/// The fused basis is stored once, followed by its scalar rounder's model.
+pub(crate) fn pack_half_projection(basis: ArrayView2<f32>, child: &[u8]) -> Vec<u8> {
+    let mut out = pack_model((basis.nrows(), basis.ncols()));
+    for &v in basis.as_standard_layout().iter() {
+        out.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+    }
+    out.extend_from_slice(child);
+    out
+}
+
+fn half_projection_parts(model: &[u8]) -> (usize, usize, &[u8], &[u8]) {
+    let mut cur = model;
+    let (rows, cols) = <(usize, usize)>::read(&mut cur);
+    let matrix = take(&mut cur, rows * cols * 2);
+    (rows, cols, matrix, cur)
+}
+
+pub(crate) fn unpack_half_projection(model: &[u8]) -> (Array2<f32>, &[u8]) {
+    let (rows, cols, matrix, child) = half_projection_parts(model);
+    let halves: Vec<half::f16> = matrix.as_chunks::<2>().0.iter()
+        .map(|&b| half::f16::from_bits(u16::from_le_bytes(b)))
+        .collect();
+    let mut values = vec![0.0; halves.len()];
+    halves.convert_to_f32_slice(&mut values);
+    (Array2::from_shape_vec((rows, cols), values).unwrap(), child)
+}
+
+pub(crate) fn half_projection_child(model: &[u8]) -> (usize, &[u8]) {
+    let (_, cols, _, child) = half_projection_parts(model);
+    (cols, child)
+}
+
 /// A local centroid count, pipeline model and metadata calibration.
 pub(crate) type TieredLocalModel<M> = (usize, M, Array2<f32>);
 
-/// The leading marker distinguishes a routed model from a legacy pipeline model.
+/// The metadata format is persisted with the routed model so old stores remain readable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TieredFormat {
+    Raw,
+    Half,
+    Compact,
+    Legacy,
+}
+
 const TIERED_MODEL: u32 = u32::MAX;
+const TIERED_MODEL_V2: u32 = u32::MAX - 1;
 
 pub(crate) fn is_tiered_model(model: &[u8]) -> bool {
-    unpack_model_head::<u32>(model) == TIERED_MODEL
+    matches!(unpack_model_head::<u32>(model), TIERED_MODEL | TIERED_MODEL_V2)
 }
 
 pub(crate) fn pack_tiered_model(
-    coarse: Array2<f32>, locals: Vec<TieredLocalModel<Vec<u8>>>,
+    format: TieredFormat, fused: bool, coarse: Array2<f32>, locals: Vec<TieredLocalModel<Vec<u8>>>,
 ) -> Vec<u8> {
-    let mut out = pack_model((TIERED_MODEL, coarse, locals.len()));
+    let tag = match format {
+        TieredFormat::Raw => 0u8,
+        TieredFormat::Half => 1,
+        TieredFormat::Compact => 2,
+        TieredFormat::Legacy => unreachable!("legacy models are read only"),
+    };
+    let mut out = pack_model((TIERED_MODEL_V2, tag | if fused { 0x80 } else { 0 }, coarse, locals.len()));
     for (k, model, calibration) in locals {
         (k, calibration, model.len()).write(&mut out);
         out.extend_from_slice(&model);
@@ -445,16 +522,32 @@ pub(crate) fn pack_tiered_model(
 }
 
 /// Borrow the large pipeline models while reading the routing and calibration tables.
-pub(crate) fn unpack_tiered_model(model: &[u8]) -> (Array2<f32>, Vec<TieredLocalModel<&[u8]>>) {
+pub(crate) fn unpack_tiered_model(
+    model: &[u8],
+) -> (TieredFormat, bool, Array2<f32>, Vec<TieredLocalModel<&[u8]>>) {
     let mut cur = model;
-    let (marker, coarse, count) = <(u32, Array2<f32>, usize)>::read(&mut cur);
-    assert_eq!(marker, TIERED_MODEL);
+    let marker = u32::read(&mut cur);
+    let (format, fused) = match marker {
+        TIERED_MODEL => (TieredFormat::Legacy, false),
+        TIERED_MODEL_V2 => {
+            let tag = u8::read(&mut cur);
+            let format = match tag & 0x7f {
+                0 => TieredFormat::Raw,
+                1 => TieredFormat::Half,
+                2 => TieredFormat::Compact,
+                _ => panic!("unknown TieredQ metadata format"),
+            };
+            (format, tag & 0x80 != 0)
+        }
+        _ => panic!("unknown TieredQ model marker"),
+    };
+    let (coarse, count) = <(Array2<f32>, usize)>::read(&mut cur);
     let locals = (0..count).map(|_| {
         let (k, calibration, len) = <(usize, Array2<f32>, usize)>::read(&mut cur);
         (k, take(&mut cur, len), calibration)
     }).collect();
     assert!(cur.is_empty());
-    (coarse, locals)
+    (format, fused, coarse, locals)
 }
 
 /// The leading centroid byte of a TieredQ row.
@@ -468,16 +561,18 @@ pub(crate) fn shift_centroid(code: &mut [u8], offset: i32) {
 }
 
 /// TieredQ's correction follows its centroid byte, and its factor trails the levels.
-/// Each is replaced by one affine-quantized byte, with sqrt companding for the factor.
+/// The compact format reserves 255 for a full-precision escape outside the fit range.
+/// Both new formats place metadata immediately after the optional centroid byte.
 pub(crate) struct TieredMetadata {
     centroids: usize,
     correct: bool,
     rescale: bool,
+    format: TieredFormat,
 }
 
 impl TieredMetadata {
-    pub(crate) fn new(centroids: usize, correct: bool, rescale: bool) -> Self {
-        Self { centroids, correct, rescale }
+    pub(crate) fn new(centroids: usize, correct: bool, rescale: bool, format: TieredFormat) -> Self {
+        Self { centroids, correct, rescale, format }
     }
 
     fn centroid(&self, code: &[u8]) -> usize {
@@ -518,13 +613,13 @@ impl TieredMetadata {
                     ranges[[i, 2 * j]] = ranges[[k, 2 * j]];
                     ranges[[i, 2 * j + 1]] = ranges[[k, 2 * j + 1]];
                 }
-                ranges[[i, 2 * j + 1]] = (ranges[[i, 2 * j + 1]] - ranges[[i, 2 * j]]) / 255.0;
+                ranges[[i, 2 * j + 1]] = (ranges[[i, 2 * j + 1]] - ranges[[i, 2 * j]]) / 254.0;
             }
         }
         ranges.slice(ndarray::s![..k, ..]).to_owned()
     }
 
-    pub(crate) fn compress(&self, mut code: Vec<u8>, calibration: &Array2<f32>) -> Vec<u8> {
+    fn compress_legacy(&self, mut code: Vec<u8>, calibration: &Array2<f32>) -> Vec<u8> {
         if calibration.is_empty() {
             return code;
         }
@@ -548,7 +643,7 @@ impl TieredMetadata {
         code
     }
 
-    pub(crate) fn expand(&self, mut code: Vec<u8>, calibration: &Array2<f32>) -> Vec<u8> {
+    fn expand_legacy(&self, mut code: Vec<u8>, calibration: &Array2<f32>) -> Vec<u8> {
         if calibration.is_empty() {
             return code;
         }
@@ -564,12 +659,165 @@ impl TieredMetadata {
         }
         code
     }
+
+    fn write_field(&self, out: &mut Vec<u8>, value: f32, bounds: (f32, f32), factor: bool) {
+        match self.format {
+            TieredFormat::Half => {
+                let half = half::f16::from_f32(value);
+                if half.is_finite() {
+                    out.extend_from_slice(&half.to_bits().to_le_bytes());
+                } else {
+                    out.extend_from_slice(&0x7e00u16.to_le_bytes());
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            TieredFormat::Compact => {
+                let (lo, step) = bounds;
+                let v = if factor { value.sqrt() } else { value };
+                let q = if step > 0.0 { (v - lo) / step } else if v == lo { 0.0 } else { f32::NAN };
+                if (0.0..=254.0).contains(&q) {
+                    out.push(q.round() as u8);
+                } else {
+                    out.push(255);
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn read_field(&self, cur: &mut &[u8], bounds: (f32, f32), factor: bool) -> f32 {
+        match self.format {
+            TieredFormat::Half => {
+                let bits = u16::from_le_bytes(take(cur, 2).try_into().unwrap());
+                if bits == 0x7e00 { f32::read(cur) } else { half::f16::from_bits(bits).to_f32() }
+            }
+            TieredFormat::Compact => {
+                let q = u8::read(cur);
+                if q == 255 { return f32::read(cur); }
+                let v = bounds.0 + bounds.1 * f32::from(q);
+                if factor { v * v } else { v }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn bounds(&self, calibration: &Array2<f32>, code: &[u8], field: usize) -> (f32, f32) {
+        if calibration.is_empty() { return (0.0, 0.0); }
+        let row = self.centroid(code);
+        (calibration[[row, 2 * field]], calibration[[row, 2 * field + 1]])
+    }
+
+    pub(crate) fn compress(&self, code: Vec<u8>, calibration: &Array2<f32>) -> Vec<u8> {
+        match self.format {
+            TieredFormat::Raw => return code,
+            TieredFormat::Legacy => return self.compress_legacy(code, calibration),
+            _ => {}
+        }
+        if !self.correct && !self.rescale { return code; }
+        let prefix = usize::from(self.centroids > 0);
+        let mut out = Vec::with_capacity(code.len());
+        out.extend_from_slice(&code[..prefix]);
+        let mut start = prefix;
+        let mut end = code.len();
+        if self.correct {
+            let value = f32::from_le_bytes(code[start..start + 4].try_into().unwrap());
+            self.write_field(&mut out, value, self.bounds(calibration, &code, 0), false);
+            start += 4;
+        }
+        if self.rescale {
+            end -= 4;
+            let value = f32::from_le_bytes(code[end..].try_into().unwrap());
+            self.write_field(&mut out, value, self.bounds(calibration, &code, 1), true);
+        }
+        out.extend_from_slice(&code[start..end]);
+        out
+    }
+
+    pub(crate) fn expand(&self, code: Vec<u8>, calibration: &Array2<f32>) -> Vec<u8> {
+        match self.format {
+            TieredFormat::Raw => return code,
+            TieredFormat::Legacy => return self.expand_legacy(code, calibration),
+            _ => {}
+        }
+        if !self.correct && !self.rescale { return code; }
+        let prefix = usize::from(self.centroids > 0);
+        let mut out = Vec::with_capacity(code.len() + 8);
+        out.extend_from_slice(&code[..prefix]);
+        let mut cur = &code[prefix..];
+        if self.correct {
+            let value = self.read_field(&mut cur, self.bounds(calibration, &code, 0), false);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let factor = self.rescale.then(|| self.read_field(&mut cur, self.bounds(calibration, &code, 1), true));
+        out.extend_from_slice(cur);
+        if let Some(value) = factor { out.extend_from_slice(&value.to_le_bytes()); }
+        out
+    }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::array;
+
+    #[test]
+    fn packed_lookup_matches_unpacked_levels() {
+        let layout = MixedLayout::new(vec![1, 3, 5, 8, 2]).scalars(1);
+        let levels = array![[1, 5, 17, 220, 3], [0, 7, 31, 255, 0]];
+        let factors = array![0.75, 1.25];
+        let codes = layout.pack(levels.view(), &[factors.view()]);
+        let lut: Vec<f32> = (0..302).map(|i| i as f32 * 0.01).collect();
+        for (i, code) in codes.iter().enumerate() {
+            let mut offset = 0;
+            let expected: f32 = levels.row(i).iter().zip([1, 3, 5, 8, 2]).map(|(&l, b)| {
+                let value = lut[offset + l as usize];
+                offset += 1 << b;
+                value
+            }).sum();
+            assert_eq!(layout.score_lut(code, &lut), expected * factors[i]);
+        }
+    }
+
+    #[test]
+    fn tiered_metadata_escapes_outside_calibration() {
+        let meta = TieredMetadata::new(1, true, true, TieredFormat::Compact);
+        let row = |correction: f32, factor: f32| {
+            let mut code = vec![0];
+            code.extend_from_slice(&correction.to_le_bytes());
+            code.extend_from_slice(&[42, 17]);
+            code.extend_from_slice(&factor.to_le_bytes());
+            code
+        };
+        let calibration = meta.calibrate(&[row(-1.0, 0.25), row(1.0, 4.0)]);
+        let ordinary = meta.compress(row(0.0, 1.0), &calibration);
+        assert_eq!(ordinary.len(), 5);
+        let outlier = row(-2.0, 9.0);
+        let escaped = meta.compress(outlier.clone(), &calibration);
+        assert_eq!(escaped.len(), ordinary.len() + 8);
+        assert_eq!(meta.expand(escaped, &calibration), outlier);
+        let half = TieredMetadata::new(1, true, true, TieredFormat::Half);
+        let half_code = half.compress(row(-0.5, 1.0), &Array2::zeros((0, 0)));
+        assert_eq!(half_code.len(), 7);
+        assert_eq!(half.expand(half_code, &Array2::zeros((0, 0))), row(-0.5, 1.0));
+    }
+
+    #[test]
+    fn legacy_tiered_model_and_code_are_still_readable() {
+        let calibration = array![[-1.0, 2.0 / 255.0, 0.5, 1.5 / 255.0]];
+        let mut bytes = pack_model((TIERED_MODEL, Array2::<f32>::zeros((0, 0)), 1usize));
+        (1usize, calibration.clone(), 1usize).write(&mut bytes);
+        bytes.push(63);
+        let (format, fused, _, locals) = unpack_tiered_model(&bytes);
+        assert!(!fused);
+        assert!(format == TieredFormat::Legacy);
+        assert_eq!(locals[0].1, &[63]);
+        let meta = TieredMetadata::new(1, true, true, format);
+        let row = vec![0, 255, 42, 255];
+        let unpacked = meta.expand(row.clone(), &calibration);
+        assert_eq!(meta.compress(unpacked, &calibration), row);
+    }
 
     #[test]
     fn f32s_round_trip() {

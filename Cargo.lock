@@ -1941,6 +1941,7 @@ dependencies = [
  "anyhow",
  "clap",
  "faer",
+ "half",
  "hdf5-metno",
  "hdf5-metno-sys",
  "linfa",
